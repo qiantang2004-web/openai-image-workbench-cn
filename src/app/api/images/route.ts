@@ -7,54 +7,29 @@ import {
     type ImageOutputFormat,
     type ImageQuality
 } from '@/lib/models';
-import crypto from 'crypto';
+import { ImageRequestError, mapImageError } from '@/lib/server/image-errors';
+import { createManagedImageStream, imageTaskGate } from '@/lib/server/image-task';
+import { createOpenAIClient } from '@/lib/server/openai-client';
+import { assertAppPassword, assertWorkbenchOrigin } from '@/lib/server/request-security';
 import fs from 'fs/promises';
 import { NextRequest, NextResponse } from 'next/server';
-import OpenAI from 'openai';
+import type OpenAI from 'openai';
 import path from 'path';
 
-// Streaming event types
-type StreamingEvent = {
-    type: 'partial_image' | 'completed' | 'error' | 'done';
-    index?: number;
-    partial_image_index?: number;
-    b64_json?: string;
-    filename?: string;
-    path?: string;
-    output_format?: string;
-    usage?: OpenAI.Images.ImagesResponse['usage'];
-    images?: Array<{
-        filename: string;
-        b64_json: string;
-        path?: string;
-        output_format: string;
-    }>;
-    error?: string;
-};
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
-const openai = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
-    baseURL: process.env.OPENAI_API_BASE_URL
-});
-
+type SavedImage = { filename: string; b64_json: string; path?: string; output_format: string };
+type ImageStreamEvent = OpenAI.Images.ImageGenStreamEvent | OpenAI.Images.ImageEditStreamEvent;
+type EditParams = OpenAI.Images.ImageEditParamsNonStreaming & { moderation?: ImageModeration };
 const outputDir = path.resolve(process.cwd(), 'generated-images');
 
-// Validate and normalize output format
 function validateOutputFormat(format: unknown): ImageOutputFormat {
     const normalized = String(format || 'png').toLowerCase();
-
-    // Handle jpg -> jpeg normalization
     const mapped = normalized === 'jpg' ? 'jpeg' : normalized;
-
-    if (IMAGE_OUTPUT_FORMATS.includes(mapped as ImageOutputFormat)) {
-        return mapped as ImageOutputFormat;
-    }
-
-    return 'png'; // default fallback
+    return IMAGE_OUTPUT_FORMATS.includes(mapped as ImageOutputFormat) ? (mapped as ImageOutputFormat) : 'png';
 }
 
-// Request fields shared by the generations and edits endpoints, read once from the multipart body.
-// Value validation beyond shape is left to OpenAI, whose 400 messages are surfaced to the client.
 function readImageParams(formData: FormData) {
     const n = parseInt((formData.get('n') as string) || '1', 10);
     const output_format = validateOutputFormat(formData.get('output_format'));
@@ -72,407 +47,129 @@ function readImageParams(formData: FormData) {
     };
 }
 
-// The SDK's ImageEditParams type omits `moderation`, but the edits endpoint accepts it (documented in the API
-// reference; the API rejects unknown parameter names, so the field is parsed rather than ignored).
-type EditParams = OpenAI.Images.ImageEditParams & { moderation?: ImageModeration };
-type EditParamsStreaming = OpenAI.Images.ImageEditParamsStreaming & { moderation?: ImageModeration };
-
-async function ensureOutputDirExists() {
-    try {
-        await fs.access(outputDir);
-    } catch (error: unknown) {
-        if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
-            try {
-                await fs.mkdir(outputDir, { recursive: true });
-                console.log(`Created output directory: ${outputDir}`);
-            } catch (mkdirError) {
-                console.error(`Error creating output directory ${outputDir}:`, mkdirError);
-                throw new Error('Failed to create image output directory.');
-            }
-        } else {
-            console.error(`Error accessing output directory ${outputDir}:`, error);
-            throw new Error(
-                `Failed to access or ensure image output directory exists. Original error: ${error instanceof Error ? error.message : String(error)}`
-            );
-        }
-    }
-}
-
-function sha256(data: string): string {
-    return crypto.createHash('sha256').update(data).digest('hex');
-}
-
 export async function POST(request: NextRequest) {
-    console.log('Received POST request to /api/images');
+    let release: (() => void) | undefined;
+    let streamOwnsLease = false;
+    const abortController = new AbortController();
+    const abort = () => abortController.abort();
+    const finish = () => {
+        request.signal.removeEventListener('abort', abort);
+        release?.();
+    };
 
-    if (!process.env.OPENAI_API_KEY) {
-        console.error('OPENAI_API_KEY is not set.');
-        return NextResponse.json({ error: 'Server configuration error: API key not found.' }, { status: 500 });
-    }
     try {
-        let effectiveStorageMode: 'fs' | 'indexeddb';
-        const explicitMode = process.env.NEXT_PUBLIC_IMAGE_STORAGE_MODE;
-        const isOnVercel = process.env.VERCEL === '1';
-
-        if (explicitMode === 'fs') {
-            effectiveStorageMode = 'fs';
-        } else if (explicitMode === 'indexeddb') {
-            effectiveStorageMode = 'indexeddb';
-        } else if (isOnVercel) {
-            effectiveStorageMode = 'indexeddb';
-        } else {
-            effectiveStorageMode = 'fs';
-        }
-        console.log(
-            `Effective Image Storage Mode: ${effectiveStorageMode} (Explicit: ${explicitMode || 'unset'}, Vercel: ${isOnVercel})`
-        );
-
-        if (effectiveStorageMode === 'fs') {
-            await ensureOutputDirExists();
-        }
-
+        assertWorkbenchOrigin(request);
         const formData = await request.formData();
+        assertAppPassword(formData.get('passwordHash'));
 
-        if (process.env.APP_PASSWORD) {
-            const clientPasswordHash = formData.get('passwordHash') as string | null;
-            if (!clientPasswordHash) {
-                console.error('Missing password hash.');
-                return NextResponse.json({ error: 'Unauthorized: Missing password hash.' }, { status: 401 });
-            }
-            const serverPasswordHash = sha256(process.env.APP_PASSWORD);
-            if (clientPasswordHash !== serverPasswordHash) {
-                console.error('Invalid password hash.');
-                return NextResponse.json({ error: 'Unauthorized: Invalid password.' }, { status: 401 });
-            }
-        }
-
-        const mode = formData.get('mode') as 'generate' | 'edit' | null;
-        const prompt = formData.get('prompt') as string | null;
+        const mode = formData.get('mode');
+        const prompt = formData.get('prompt');
         const model = formData.get('model') || DEFAULT_GPT_IMAGE_MODEL;
-
-        console.log(`Mode: ${mode}, Model: ${model}, Prompt: ${prompt ? prompt.substring(0, 50) + '...' : 'N/A'}`);
-
-        if (!mode || !prompt) {
-            return NextResponse.json({ error: 'Missing required parameters: mode and prompt' }, { status: 400 });
+        if ((mode !== 'generate' && mode !== 'edit') || typeof prompt !== 'string' || !prompt.trim()) {
+            throw new ImageRequestError(400, 'invalid_request', '请填写提示词并选择生成或编辑模式。');
         }
         if (!isGptImageModel(model)) {
-            return NextResponse.json({ error: `Unsupported model: ${String(model)}` }, { status: 400 });
+            throw new ImageRequestError(400, 'invalid_request', '所选模型不受支持，请重新选择模型。');
         }
+
+        const imageFiles = [...formData.entries()]
+            .filter(([key, value]) => key.startsWith('image_') && value instanceof File)
+            .map(([, value]) => value as File);
+        if (mode === 'edit' && imageFiles.length === 0) {
+            throw new ImageRequestError(400, 'invalid_request', '编辑模式需要至少上传一张图片。');
+        }
+        const mask = formData.get('mask');
+        if (mask !== null && !(mask instanceof File)) {
+            throw new ImageRequestError(400, 'invalid_request', '蒙版必须是图片文件。');
+        }
+
+        release = imageTaskGate.acquire();
+        if (!release) {
+            throw new ImageRequestError(409, 'busy', '已有生图或编辑任务正在处理，请等待完成后再试。');
+        }
+        const openai = await createOpenAIClient();
+        if (!openai) {
+            throw new ImageRequestError(503, 'not_configured', '尚未配置 OpenAI API Key，请打开 API 设置保存密钥后再试。');
+        }
+        request.signal.addEventListener('abort', abort, { once: true });
+        if (request.signal.aborted) abort();
+        abortController.signal.throwIfAborted();
+
+        const explicitMode = process.env.NEXT_PUBLIC_IMAGE_STORAGE_MODE;
+        const useFilesystem = explicitMode === 'fs' || (explicitMode !== 'indexeddb' && process.env.VERCEL !== '1');
+        if (useFilesystem) await fs.mkdir(outputDir, { recursive: true });
 
         const imageParams = readImageParams(formData);
-        const fileExtension = imageParams.output_format;
-
-        // Check for streaming mode
-        const streamEnabled = formData.get('stream') === 'true';
-        const partialImages = Math.max(1, Math.min(parseInt((formData.get('partial_images') as string) || '2', 10), 3));
-
-        let result: OpenAI.Images.ImagesResponse;
-
-        if (mode === 'generate') {
-            const baseParams: OpenAI.Images.ImageGenerateParams = { model, prompt, ...imageParams };
-
-            // Handle streaming mode for generation
-            if (streamEnabled) {
-                const streamParams: OpenAI.Images.ImageGenerateParamsStreaming = {
-                    ...baseParams,
-                    stream: true,
-                    partial_images: partialImages
-                };
-
-                const stream = await openai.images.generate(streamParams);
-
-                // Create SSE response
-                const encoder = new TextEncoder();
-                const timestamp = Date.now();
-
-                const readableStream = new ReadableStream({
-                    async start(controller) {
-                        try {
-                            const completedImages: Array<{
-                                filename: string;
-                                b64_json: string;
-                                path?: string;
-                                output_format: string;
-                            }> = [];
-                            let finalUsage: OpenAI.Images.ImagesResponse['usage'] | undefined;
-                            let imageIndex = 0;
-
-                            for await (const event of stream) {
-                                if (event.type === 'image_generation.partial_image') {
-                                    const partialEvent: StreamingEvent = {
-                                        type: 'partial_image',
-                                        index: imageIndex,
-                                        partial_image_index: event.partial_image_index,
-                                        b64_json: event.b64_json
-                                    };
-                                    controller.enqueue(encoder.encode(`data: ${JSON.stringify(partialEvent)}\n\n`));
-                                } else if (event.type === 'image_generation.completed') {
-                                    const currentIndex = imageIndex;
-                                    const filename = `${timestamp}-${currentIndex}.${fileExtension}`;
-
-                                    // Save to filesystem if in fs mode
-                                    if (effectiveStorageMode === 'fs' && event.b64_json) {
-                                        const buffer = Buffer.from(event.b64_json, 'base64');
-                                        const filepath = path.join(outputDir, filename);
-                                        await fs.writeFile(filepath, buffer);
-                                        console.log(`Streaming: Saved image ${filename}`);
-                                    }
-
-                                    const imageData = {
-                                        filename,
-                                        b64_json: event.b64_json || '',
-                                        output_format: fileExtension,
-                                        ...(effectiveStorageMode === 'fs' ? { path: `/api/image/${filename}` } : {})
-                                    };
-                                    completedImages.push(imageData);
-
-                                    const completedEvent: StreamingEvent = {
-                                        type: 'completed',
-                                        index: currentIndex,
-                                        filename,
-                                        b64_json: event.b64_json,
-                                        path: effectiveStorageMode === 'fs' ? `/api/image/${filename}` : undefined,
-                                        output_format: fileExtension
-                                    };
-                                    controller.enqueue(encoder.encode(`data: ${JSON.stringify(completedEvent)}\n\n`));
-
-                                    imageIndex++;
-
-                                    finalUsage = event.usage;
-                                }
-                            }
-
-                            // Send final done event with all images and usage
-                            const doneEvent: StreamingEvent = {
-                                type: 'done',
-                                images: completedImages,
-                                usage: finalUsage
-                            };
-                            controller.enqueue(encoder.encode(`data: ${JSON.stringify(doneEvent)}\n\n`));
-                            controller.close();
-                        } catch (error) {
-                            console.error('Streaming error:', error);
-                            const errorEvent: StreamingEvent = {
-                                type: 'error',
-                                error: error instanceof Error ? error.message : 'Streaming error occurred'
-                            };
-                            controller.enqueue(encoder.encode(`data: ${JSON.stringify(errorEvent)}\n\n`));
-                            controller.close();
-                        }
-                    }
-                });
-
-                return new Response(readableStream, {
-                    headers: {
-                        'Content-Type': 'text/event-stream',
-                        'Cache-Control': 'no-cache',
-                        Connection: 'keep-alive'
-                    }
-                });
-            }
-
-            console.log('Calling OpenAI generate with params:', baseParams);
-            result = await openai.images.generate(baseParams);
-        } else if (mode === 'edit') {
-            const imageFiles: File[] = [];
-            for (const [key, value] of formData.entries()) {
-                if (key.startsWith('image_') && value instanceof File) {
-                    imageFiles.push(value);
-                }
-            }
-
-            if (imageFiles.length === 0) {
-                return NextResponse.json({ error: 'No image file provided for editing.' }, { status: 400 });
-            }
-
-            const maskFile = formData.get('mask') as File | null;
-
-            const baseEditParams: EditParams = {
-                model,
-                prompt,
-                image: imageFiles,
-                ...imageParams,
-                ...(maskFile ? { mask: maskFile } : {})
+        const timestamp = Date.now();
+        const saveImage = async (base64: string | undefined, index: number): Promise<SavedImage> => {
+            if (!base64) throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
+            const filename = `${timestamp}-${index}.${imageParams.output_format}`;
+            if (useFilesystem) await fs.writeFile(path.join(outputDir, filename), Buffer.from(base64, 'base64'));
+            return {
+                filename,
+                b64_json: base64,
+                output_format: imageParams.output_format,
+                ...(useFilesystem ? { path: `/api/image/${filename}` } : {})
             };
+        };
+        const baseParams: OpenAI.Images.ImageGenerateParamsNonStreaming = { model, prompt, ...imageParams };
+        const editParams: EditParams = { model, prompt, ...imageParams, image: imageFiles, ...(mask ? { mask } : {}) };
+        const options = { signal: abortController.signal };
 
-            // Handle streaming mode for editing
-            if (streamEnabled) {
-                const streamEditParams: EditParamsStreaming = {
-                    ...baseEditParams,
-                    stream: true,
-                    partial_images: partialImages
-                };
-
-                console.log('Calling OpenAI edit with streaming, params:', {
-                    ...streamEditParams,
-                    image: `[${imageFiles.map((f) => f.name).join(', ')}]`,
-                    mask: maskFile ? maskFile.name : 'N/A'
-                });
-
-                const stream = await openai.images.edit(streamEditParams);
-
-                // Create SSE response for edit
-                const encoder = new TextEncoder();
-                const timestamp = Date.now();
-
-                const readableStream = new ReadableStream({
-                    async start(controller) {
-                        try {
-                            const completedImages: Array<{
-                                filename: string;
-                                b64_json: string;
-                                path?: string;
-                                output_format: string;
-                            }> = [];
-                            let finalUsage: OpenAI.Images.ImagesResponse['usage'] | undefined;
-                            let imageIndex = 0;
-
-                            for await (const event of stream) {
-                                if (event.type === 'image_edit.partial_image') {
-                                    const partialEvent: StreamingEvent = {
-                                        type: 'partial_image',
-                                        index: imageIndex,
-                                        partial_image_index: event.partial_image_index,
-                                        b64_json: event.b64_json
-                                    };
-                                    controller.enqueue(encoder.encode(`data: ${JSON.stringify(partialEvent)}\n\n`));
-                                } else if (event.type === 'image_edit.completed') {
-                                    const currentIndex = imageIndex;
-                                    const filename = `${timestamp}-${currentIndex}.${fileExtension}`;
-
-                                    // Save to filesystem if in fs mode
-                                    if (effectiveStorageMode === 'fs' && event.b64_json) {
-                                        const buffer = Buffer.from(event.b64_json, 'base64');
-                                        const filepath = path.join(outputDir, filename);
-                                        await fs.writeFile(filepath, buffer);
-                                        console.log(`Streaming edit: Saved image ${filename}`);
-                                    }
-
-                                    const imageData = {
-                                        filename,
-                                        b64_json: event.b64_json || '',
-                                        output_format: fileExtension,
-                                        ...(effectiveStorageMode === 'fs' ? { path: `/api/image/${filename}` } : {})
-                                    };
-                                    completedImages.push(imageData);
-
-                                    const completedEvent: StreamingEvent = {
-                                        type: 'completed',
-                                        index: currentIndex,
-                                        filename,
-                                        b64_json: event.b64_json,
-                                        path: effectiveStorageMode === 'fs' ? `/api/image/${filename}` : undefined,
-                                        output_format: fileExtension
-                                    };
-                                    controller.enqueue(encoder.encode(`data: ${JSON.stringify(completedEvent)}\n\n`));
-
-                                    imageIndex++;
-
-                                    finalUsage = event.usage;
-                                }
-                            }
-
-                            // Send final done event with all images and usage
-                            const doneEvent: StreamingEvent = {
-                                type: 'done',
-                                images: completedImages,
-                                usage: finalUsage
-                            };
-                            controller.enqueue(encoder.encode(`data: ${JSON.stringify(doneEvent)}\n\n`));
-                            controller.close();
-                        } catch (error) {
-                            console.error('Streaming edit error:', error);
-                            const errorEvent: StreamingEvent = {
-                                type: 'error',
-                                error: error instanceof Error ? error.message : 'Streaming error occurred'
-                            };
-                            controller.enqueue(encoder.encode(`data: ${JSON.stringify(errorEvent)}\n\n`));
-                            controller.close();
-                        }
+        if (formData.get('stream') === 'true') {
+            const partialImages = Math.max(1, Math.min(parseInt((formData.get('partial_images') as string) || '2', 10) || 2, 3));
+            const source: AsyncIterable<ImageStreamEvent> = mode === 'generate'
+                ? await openai.images.generate({ ...baseParams, stream: true, partial_images: partialImages }, options)
+                : await openai.images.edit({ ...editParams, stream: true, partial_images: partialImages }, options);
+            const images: SavedImage[] = [];
+            let usage: OpenAI.Images.ImagesResponse['usage'];
+            const readable = createManagedImageStream({
+                source,
+                signal: request.signal,
+                abort,
+                release: finish,
+                async onEvent(event, emit) {
+                    if (event.type === 'image_generation.partial_image' || event.type === 'image_edit.partial_image') {
+                        emit({ type: 'partial_image', index: images.length, partial_image_index: event.partial_image_index, b64_json: event.b64_json });
+                    } else {
+                        const index = images.length;
+                        const image = await saveImage(event.b64_json, index);
+                        images.push(image);
+                        usage = event.usage;
+                        emit({ type: 'completed', index, ...image });
                     }
-                });
-
-                return new Response(readableStream, {
-                    headers: {
-                        'Content-Type': 'text/event-stream',
-                        'Cache-Control': 'no-cache',
-                        Connection: 'keep-alive'
-                    }
-                });
-            }
-
-            console.log('Calling OpenAI edit with params:', {
-                ...baseEditParams,
-                image: `[${imageFiles.map((f) => f.name).join(', ')}]`,
-                mask: maskFile ? maskFile.name : 'N/A'
+                },
+                onComplete(emit) {
+                    if (!images.length) throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
+                    emit({ type: 'done', images, usage });
+                },
+                onError(error, emit) {
+                    const mapped = mapImageError(error);
+                    emit({ type: 'error', error: mapped.error, code: mapped.code });
+                }
             });
-            result = await openai.images.edit(baseEditParams);
-        } else {
-            return NextResponse.json({ error: 'Invalid mode specified' }, { status: 400 });
+            const response = new Response(readable, {
+                headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' }
+            });
+            streamOwnsLease = true;
+            return response;
         }
 
-        console.log('OpenAI API call successful.');
-
-        if (!result || !Array.isArray(result.data) || result.data.length === 0) {
-            console.error('Invalid or empty data received from OpenAI API:', result);
-            return NextResponse.json({ error: 'Failed to retrieve image data from API.' }, { status: 500 });
+        const result = mode === 'generate'
+            ? await openai.images.generate(baseParams, options)
+            : await openai.images.edit(editParams, options);
+        if (!Array.isArray(result.data) || !result.data.length) {
+            throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
         }
-
-        const savedImagesData = await Promise.all(
-            result.data.map(async (imageData, index) => {
-                if (!imageData.b64_json) {
-                    console.error(`Image data ${index} is missing b64_json.`);
-                    throw new Error(`Image data at index ${index} is missing base64 data.`);
-                }
-                const buffer = Buffer.from(imageData.b64_json, 'base64');
-                const timestamp = Date.now();
-                const filename = `${timestamp}-${index}.${fileExtension}`;
-
-                if (effectiveStorageMode === 'fs') {
-                    const filepath = path.join(outputDir, filename);
-                    console.log(`Attempting to save image to: ${filepath}`);
-                    await fs.writeFile(filepath, buffer);
-                    console.log(`Successfully saved image: ${filename}`);
-                } else {
-                }
-
-                const imageResult: { filename: string; b64_json: string; path?: string; output_format: string } = {
-                    filename: filename,
-                    b64_json: imageData.b64_json,
-                    output_format: fileExtension
-                };
-
-                if (effectiveStorageMode === 'fs') {
-                    imageResult.path = `/api/image/${filename}`;
-                }
-
-                return imageResult;
-            })
-        );
-
-        console.log(`All images processed. Mode: ${effectiveStorageMode}`);
-
-        return NextResponse.json({ images: savedImagesData, usage: result.usage });
-    } catch (error: unknown) {
-        console.error('Error in /api/images:', error);
-
-        let errorMessage = 'An unexpected error occurred.';
-        let status = 500;
-
-        if (error instanceof Error) {
-            errorMessage = error.message;
-            if (typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number') {
-                status = error.status;
-            }
-        } else if (typeof error === 'object' && error !== null) {
-            if ('message' in error && typeof error.message === 'string') {
-                errorMessage = error.message;
-            }
-            if ('status' in error && typeof error.status === 'number') {
-                status = error.status;
-            }
+        const images: SavedImage[] = [];
+        for (const [index, image] of result.data.entries()) {
+            images.push(await saveImage(image.b64_json, index));
         }
-
-        return NextResponse.json({ error: errorMessage }, { status });
+        return NextResponse.json({ images, usage: result.usage }, { headers: { 'Cache-Control': 'no-store' } });
+    } catch (error) {
+        const mapped = mapImageError(error);
+        return NextResponse.json({ error: mapped.error, code: mapped.code }, { status: mapped.status, headers: { 'Cache-Control': 'no-store' } });
+    } finally {
+        if (!streamOwnsLease) finish();
     }
 }

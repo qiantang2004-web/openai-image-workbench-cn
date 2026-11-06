@@ -2,7 +2,7 @@
 
 import type { HistoryMetadata } from '@/app/page';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
     Dialog,
@@ -27,7 +27,8 @@ import {
     HardDrive,
     Database,
     FileImage,
-    Trash2
+    Trash2,
+    Inbox
 } from 'lucide-react';
 import Image from 'next/image';
 import * as React from 'react';
@@ -47,12 +48,27 @@ type HistoryPanelProps = {
 
 const formatDuration = (ms: number): string => {
     if (ms < 1000) {
-        return `${ms}ms`;
+        return `${ms} 毫秒`;
     }
-    return `${(ms / 1000).toFixed(1)}s`;
+    return `${(ms / 1000).toFixed(1)} 秒`;
 };
 
 const formatUsd = (tokens: number, perMillion: number): string => tokensToUsd(tokens, perMillion).toFixed(4);
+
+const QUALITY_LABELS: Record<HistoryMetadata['quality'], string> = {
+    auto: '自动',
+    low: '低',
+    medium: '中',
+    high: '高',
+    xhigh: '超高',
+    max: '最高'
+};
+const BACKGROUND_LABELS: Record<HistoryMetadata['background'], string> = {
+    auto: '自动',
+    opaque: '不透明',
+    transparent: '透明'
+};
+const MODERATION_LABELS: Record<HistoryMetadata['moderation'], string> = { auto: '自动', low: '低' };
 
 // Selectable models grouped by identical pricing, for the total-cost summary.
 const RATE_GROUPS = GPT_IMAGE_MODELS.reduce<{ rates: ModelRates; models: GptImageModel[] }[]>((groups, model) => {
@@ -88,20 +104,30 @@ function HistoryPanelImpl({
     const [isTotalCostDialogOpen, setIsTotalCostDialogOpen] = React.useState(false);
     const [copiedTimestamp, setCopiedTimestamp] = React.useState<number | null>(null);
 
-    const { totalCost, totalImages } = React.useMemo(() => {
+    const { totalCost, totalImages, knownCostImages, unknownCostEntries } = React.useMemo(() => {
         let cost = 0;
         let images = 0;
+        let knownImages = 0;
+        let unknownEntries = 0;
         history.forEach((item) => {
             if (item.costDetails) {
                 cost += item.costDetails.estimated_cost_usd;
+                knownImages += item.images?.length ?? 0;
+            } else {
+                unknownEntries += 1;
             }
             images += item.images?.length ?? 0;
         });
 
-        return { totalCost: Math.round(cost * 10000) / 10000, totalImages: images };
+        return {
+            totalCost: Math.round(cost * 10000) / 10000,
+            totalImages: images,
+            knownCostImages: knownImages,
+            unknownCostEntries: unknownEntries
+        };
     }, [history]);
 
-    const averageCost = totalImages > 0 ? totalCost / totalImages : 0;
+    const averageCost = knownCostImages > 0 ? totalCost / knownCostImages : null;
 
     const handleCopy = async (text: string | null | undefined, timestamp: number) => {
         if (!text) return;
@@ -115,60 +141,67 @@ function HistoryPanelImpl({
     };
 
     return (
-        <Card className='flex h-full w-full flex-col overflow-hidden rounded-lg border border-white/10 bg-black'>
-            <CardHeader className='flex flex-row items-center justify-between gap-4 border-b border-white/10 px-4 py-3'>
-                <div className='flex items-center gap-2'>
-                    <CardTitle className='text-lg font-medium text-white'>History</CardTitle>
-                    {totalCost > 0 && (
+        <Card className='studio-panel border-border bg-card flex w-full flex-col gap-0 overflow-hidden rounded-2xl border py-0 shadow-none'>
+            <CardHeader className='border-border flex min-h-[60px] flex-row flex-wrap items-center justify-between gap-3 border-b px-5 py-3 [.border-b]:pb-3'>
+                <div className='flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5'>
+                    <CardTitle className='text-foreground text-base font-semibold'>创作记录</CardTitle>
+                    <CardDescription className='border-border basis-full text-[11px] sm:basis-auto sm:border-l sm:pl-3 sm:text-xs'>
+                        历史仅保存在当前浏览器
+                    </CardDescription>
+                    {history.length > 0 && (
                         <Dialog open={isTotalCostDialogOpen} onOpenChange={setIsTotalCostDialogOpen}>
                             <DialogTrigger asChild>
                                 <button
-                                    className='mt-0.5 flex items-center gap-1 rounded-full bg-green-600/80 px-1.5 py-0.5 text-[12px] text-white transition-colors hover:bg-green-500/90'
-                                    aria-label='Show total cost summary'>
-                                    Total Cost: ${totalCost.toFixed(4)}
+                                    className='border-primary/15 bg-primary/10 text-primary hover:bg-primary/15 flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors'
+                                    aria-label='查看累计费用估算'>
+                                    {knownCostImages > 0
+                                        ? `${unknownCostEntries > 0 ? '已知费用估算' : '累计估算'}：$${totalCost.toFixed(4)}`
+                                        : '费用未提供'}
                                 </button>
                             </DialogTrigger>
-                            <DialogContent className='border-neutral-700 bg-neutral-900 text-white sm:max-w-[450px]'>
+                            <DialogContent className='border-border bg-card text-foreground max-h-[85vh] overflow-y-auto rounded-2xl sm:max-w-[450px]'>
                                 <DialogHeader>
-                                    <DialogTitle className='text-white'>Total Cost Summary</DialogTitle>
+                                    <DialogTitle className='text-foreground'>累计费用估算</DialogTitle>
                                     {/* Add sr-only description for accessibility */}
-                                    <DialogDescription className='sr-only'>
-                                        A summary of the total estimated cost for all generated images in the history.
+                                    <DialogDescription className='text-muted-foreground text-xs'>
+                                        仅统计当前浏览器的历史记录，以 OpenAI 官方账单为准，不代表账户余额。
                                     </DialogDescription>
                                 </DialogHeader>
-                                <div className='space-y-2 pt-1 text-xs text-neutral-400'>
+                                <div className='text-muted-foreground flex flex-col gap-2 pt-1 text-xs'>
                                     {RATE_GROUPS.map(({ rates, models }) => (
-                                        <div key={models.join(',')} className='space-y-1'>
+                                        <div key={models.join(',')} className='flex flex-col gap-1'>
                                             <p className='font-medium'>{models.join(', ')}:</p>
                                             <ul className='list-disc pl-4'>
-                                                <li>Text Input: ${rates.textInputPerMillion} / 1M tokens</li>
-                                                <li>Image Input: ${rates.imageInputPerMillion} / 1M tokens</li>
-                                                <li>Image Output: ${rates.imageOutputPerMillion} / 1M tokens</li>
+                                                <li>文本输入： ${rates.textInputPerMillion} / 百万 token</li>
+                                                <li>图像输入： ${rates.imageInputPerMillion} / 百万 token</li>
+                                                <li>图像输出： ${rates.imageOutputPerMillion} / 百万 token</li>
                                             </ul>
                                         </div>
                                     ))}
                                 </div>
-                                <div className='space-y-2 py-4 text-sm text-neutral-300'>
+                                <div className='text-muted-foreground flex flex-col gap-3 py-4 text-sm'>
                                     <div className='flex justify-between'>
-                                        <span>Total Images Generated:</span> <span>{totalImages.toLocaleString()}</span>
+                                        <span>历史图片总数：</span> <span>{totalImages.toLocaleString()}</span>
                                     </div>
                                     <div className='flex justify-between'>
-                                        <span>Average Cost Per Image:</span> <span>${averageCost.toFixed(4)}</span>
+                                        <span>平均每张估算（已知费用）：</span>
+                                        <span>{averageCost === null ? '无法估算' : `$${averageCost.toFixed(4)}`}</span>
                                     </div>
-                                    <hr className='my-2 border-neutral-700' />
-                                    <div className='flex justify-between font-medium text-white'>
-                                        <span>Total Estimated Cost:</span>
-                                        <span>${totalCost.toFixed(4)}</span>
+                                    <hr className='border-border my-2' />
+                                    <div className='text-foreground flex justify-between font-medium'>
+                                        <span>{unknownCostEntries > 0 ? '已知费用估算合计：' : '估算总费用：'}</span>
+                                        <span>{knownCostImages > 0 ? `$${totalCost.toFixed(4)}` : '无法估算'}</span>
                                     </div>
+                                    {unknownCostEntries > 0 && (
+                                        <p className='text-muted-foreground text-xs'>
+                                            {unknownCostEntries} 条记录未返回完整用量，未计入费用合计和均价。
+                                        </p>
+                                    )}
                                 </div>
                                 <DialogFooter>
                                     <DialogClose asChild>
-                                        <Button
-                                            type='button'
-                                            variant='secondary'
-                                            size='sm'
-                                            className='bg-neutral-700 text-neutral-200 hover:bg-neutral-600'>
-                                            Close
+                                        <Button type='button' variant='secondary' size='sm' className='rounded-lg'>
+                                            关闭
                                         </Button>
                                     </DialogClose>
                                 </DialogFooter>
@@ -176,23 +209,24 @@ function HistoryPanelImpl({
                         </Dialog>
                     )}
                 </div>
-                {history.length > 0 && (
-                    <Button
-                        variant='ghost'
-                        size='sm'
-                        onClick={onClearHistory}
-                        className='h-auto rounded-md px-2 py-1 text-white/60 hover:bg-white/10 hover:text-white'>
-                        Clear
-                    </Button>
-                )}
+                <Button
+                    variant='outline'
+                    size='sm'
+                    onClick={onClearHistory}
+                    disabled={history.length === 0}
+                    className='shrink-0'>
+                    <Trash2 data-icon='inline-start' />
+                    清空记录
+                </Button>
             </CardHeader>
-            <CardContent className='flex-grow overflow-y-auto p-4'>
+            <CardContent className={cn('overflow-y-auto', history.length === 0 ? 'p-0' : 'p-5')}>
                 {history.length === 0 ? (
-                    <div className='flex h-full items-center justify-center text-white/40'>
-                        <p>Generated images will appear here.</p>
+                    <div className='text-muted-foreground flex min-h-[135px] flex-col items-center justify-center gap-3 px-5 py-6'>
+                        <Inbox className='text-muted-foreground/75 size-10' strokeWidth={1.3} />
+                        <p className='text-center text-sm'>还没有作品，开始你的第一次创作吧。</p>
                     </div>
                 ) : (
-                    <div className='grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'>
+                    <div className='grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5'>
                         {[...history].map((item) => {
                             const firstImage = item.images?.[0];
                             const imageCount = item.images?.length ?? 0;
@@ -212,57 +246,55 @@ function HistoryPanelImpl({
                             }
 
                             return (
-                                <div key={itemKey} className='flex flex-col'>
+                                <div
+                                    key={itemKey}
+                                    className='border-border bg-background/25 flex min-w-0 flex-col overflow-hidden rounded-xl border'>
                                     <div className='group relative'>
                                         <button
                                             onClick={() => onSelectImage(item)}
-                                            className='relative block aspect-square w-full overflow-hidden rounded-t-md border border-white/20 transition-all duration-150 group-hover:border-white/40 focus:ring-2 focus:ring-white focus:ring-offset-2 focus:ring-offset-black focus:outline-none'
-                                            aria-label={`View image batch from ${new Date(item.timestamp).toLocaleString()}`}>
+                                            className='bg-muted/30 focus-visible:outline-primary relative block aspect-square w-full overflow-hidden transition-all duration-150 hover:brightness-110 focus-visible:outline-2 focus-visible:-outline-offset-2'
+                                            aria-label={`查看 ${new Date(item.timestamp).toLocaleString()} 生成的图片`}>
                                             {thumbnailUrl ? (
                                                 <Image
                                                     src={thumbnailUrl}
-                                                    alt={`Preview for batch generated at ${new Date(item.timestamp).toLocaleString()}`}
+                                                    alt={`${new Date(item.timestamp).toLocaleString()} 生成的图片预览`}
                                                     width={150}
                                                     height={150}
-                                                    className='h-full w-full object-cover'
+                                                    className='size-full object-cover'
                                                     unoptimized
                                                 />
                                             ) : (
-                                                <div className='flex h-full w-full items-center justify-center bg-neutral-800 text-neutral-500'>
-                                                    ?
+                                                <div className='bg-muted text-muted-foreground flex size-full items-center justify-center'>
+                                                    <FileImage className='size-8' strokeWidth={1.5} />
                                                 </div>
                                             )}
-                                            <div
-                                                className={cn(
-                                                    'pointer-events-none absolute top-1 left-1 z-10 flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] text-white',
-                                                    item.mode === 'edit' ? 'bg-orange-600/80' : 'bg-blue-600/80'
-                                                )}>
+                                            <div className='pointer-events-none absolute top-2 left-2 flex items-center gap-1 rounded-md border border-border bg-overlay/90 px-1.5 py-1 text-[10px] text-overlay-foreground'>
                                                 {item.mode === 'edit' ? (
                                                     <Pencil size={12} />
                                                 ) : (
                                                     <SparklesIcon size={12} />
                                                 )}
-                                                {item.mode === 'edit' ? 'Edit' : 'Create'}
+                                                {item.mode === 'edit' ? '编辑' : '生成'}
                                             </div>
-                                            {isMultiImage && (
-                                                <div className='pointer-events-none absolute right-1 bottom-1 z-10 flex items-center gap-1 rounded-full bg-black/70 px-1.5 py-0.5 text-[12px] text-white'>
-                                                    <Layers size={16} />
-                                                    {imageCount}
-                                                </div>
-                                            )}
-                                            <div className='pointer-events-none absolute bottom-1 left-1 z-10 flex items-center gap-1'>
-                                                <div className='flex items-center gap-1 rounded-full border border-white/10 bg-neutral-900/80 px-1 py-0.5 text-[11px] text-white/70'>
+                                            <div className='pointer-events-none absolute right-2 bottom-2 left-2 flex flex-wrap items-center gap-1'>
+                                                <div className='flex items-center gap-1 rounded-md border border-border bg-overlay/90 px-1.5 py-1 text-[10px] text-overlay-foreground/90'>
                                                     {originalStorageMode === 'fs' ? (
-                                                        <HardDrive size={12} className='text-neutral-400' />
+                                                        <HardDrive size={12} className='text-muted-foreground' />
                                                     ) : (
-                                                        <Database size={12} className='text-blue-400' />
+                                                        <Database size={12} className='text-primary' />
                                                     )}
-                                                    <span>{originalStorageMode === 'fs' ? 'file' : 'db'}</span>
+                                                    <span>{originalStorageMode === 'fs' ? '磁盘' : '浏览器'}</span>
                                                 </div>
                                                 {item.output_format && (
-                                                    <div className='flex items-center gap-1 rounded-full border border-white/10 bg-neutral-900/80 px-1 py-0.5 text-[11px] text-white/70'>
-                                                        <FileImage size={12} className='text-neutral-400' />
+                                                    <div className='flex items-center gap-1 rounded-md border border-border bg-overlay/90 px-1.5 py-1 text-[10px] text-overlay-foreground/90'>
+                                                        <FileImage size={12} className='text-muted-foreground' />
                                                         <span>{outputFormat.toUpperCase()}</span>
+                                                    </div>
+                                                )}
+                                                {isMultiImage && (
+                                                    <div className='flex items-center gap-1 rounded-md border border-border bg-overlay/90 px-1.5 py-1 text-[10px] text-overlay-foreground/90'>
+                                                        <Layers size={12} />
+                                                        {imageCount} 张
                                                     </div>
                                                 )}
                                             </div>
@@ -277,43 +309,46 @@ function HistoryPanelImpl({
                                                             e.stopPropagation();
                                                             setOpenCostDialogTimestamp(itemKey);
                                                         }}
-                                                        className='absolute top-1 right-1 z-20 flex items-center gap-0.5 rounded-full bg-green-600/80 px-1.5 py-0.5 text-[11px] text-white transition-colors hover:bg-green-500/90'
-                                                        aria-label='Show cost breakdown'>
+                                                        className='border-primary/20 bg-card/95 text-primary hover:bg-muted absolute top-2 right-2 flex items-center gap-0.5 rounded-md border px-1.5 py-1 text-[10px] transition-colors'
+                                                        aria-label='查看费用估算明细'>
+                                                        约
                                                         <DollarSign size={12} />
                                                         {item.costDetails.estimated_cost_usd.toFixed(4)}
                                                     </button>
                                                 </DialogTrigger>
-                                                <DialogContent className='border-neutral-700 bg-neutral-900 text-white sm:max-w-[450px]'>
+                                                <DialogContent className='border-border bg-card text-foreground max-h-[85vh] overflow-y-auto rounded-2xl sm:max-w-[450px]'>
                                                     <DialogHeader>
-                                                        <DialogTitle className='text-white'>Cost Breakdown</DialogTitle>
-                                                        <DialogDescription className='sr-only'>
-                                                            Estimated cost breakdown for this image generation.
+                                                        <DialogTitle className='text-foreground'>
+                                                            费用估算明细
+                                                        </DialogTitle>
+                                                        <DialogDescription className='text-muted-foreground text-xs'>
+                                                            本次生成的费用估算，以 OpenAI 官方账单为准。
                                                         </DialogDescription>
                                                     </DialogHeader>
                                                     {(() => {
                                                         const rates = getModelRates(model);
                                                         return (
                                                             <>
-                                                                <div className='space-y-1 pt-1 text-xs text-neutral-400'>
-                                                                    <p>Pricing for {model}:</p>
+                                                                <div className='text-muted-foreground flex flex-col gap-1 pt-1 text-xs'>
+                                                                    <p>{model} 估算单价：</p>
                                                                     <ul className='list-disc pl-4'>
                                                                         <li>
-                                                                            Text Input: ${rates.textInputPerMillion} /
-                                                                            1M tokens
+                                                                            文本输入： ${rates.textInputPerMillion} /
+                                                                            百万 token
                                                                         </li>
                                                                         <li>
-                                                                            Image Input: ${rates.imageInputPerMillion} /
-                                                                            1M tokens
+                                                                            图像输入： ${rates.imageInputPerMillion} /
+                                                                            百万 token
                                                                         </li>
                                                                         <li>
-                                                                            Image Output: ${rates.imageOutputPerMillion}{' '}
-                                                                            / 1M tokens
+                                                                            图像输出： ${rates.imageOutputPerMillion} /
+                                                                            百万 token
                                                                         </li>
                                                                     </ul>
                                                                 </div>
-                                                                <div className='space-y-2 py-4 text-sm text-neutral-300'>
+                                                                <div className='text-muted-foreground flex flex-col gap-3 py-4 text-sm'>
                                                                     <div className='flex justify-between'>
-                                                                        <span>Text Input Tokens:</span>{' '}
+                                                                        <span>文本输入 token：</span>{' '}
                                                                         <span>
                                                                             {item.costDetails.text_input_tokens.toLocaleString()}{' '}
                                                                             (~$
@@ -326,7 +361,7 @@ function HistoryPanelImpl({
                                                                     </div>
                                                                     {item.costDetails.image_input_tokens > 0 && (
                                                                         <div className='flex justify-between'>
-                                                                            <span>Image Input Tokens:</span>{' '}
+                                                                            <span>图像输入 token：</span>{' '}
                                                                             <span>
                                                                                 {item.costDetails.image_input_tokens.toLocaleString()}{' '}
                                                                                 (~$
@@ -339,7 +374,7 @@ function HistoryPanelImpl({
                                                                         </div>
                                                                     )}
                                                                     <div className='flex justify-between'>
-                                                                        <span>Image Output Tokens:</span>{' '}
+                                                                        <span>图像输出 token：</span>{' '}
                                                                         <span>
                                                                             {item.costDetails.image_output_tokens.toLocaleString()}{' '}
                                                                             (~$
@@ -350,9 +385,9 @@ function HistoryPanelImpl({
                                                                             )
                                                                         </span>
                                                                     </div>
-                                                                    <hr className='my-2 border-neutral-700' />
-                                                                    <div className='flex justify-between font-medium text-white'>
-                                                                        <span>Total Estimated Cost:</span>
+                                                                    <hr className='border-border my-2' />
+                                                                    <div className='text-foreground flex justify-between font-medium'>
+                                                                        <span>估算总费用：</span>
                                                                         <span>
                                                                             $
                                                                             {item.costDetails.estimated_cost_usd.toFixed(
@@ -370,32 +405,40 @@ function HistoryPanelImpl({
                                                                 type='button'
                                                                 variant='secondary'
                                                                 size='sm'
-                                                                className='bg-neutral-700 text-neutral-200 hover:bg-neutral-600'>
-                                                                Close
+                                                                className='rounded-lg'>
+                                                                关闭
                                                             </Button>
                                                         </DialogClose>
                                                     </DialogFooter>
                                                 </DialogContent>
                                             </Dialog>
                                         )}
+                                        {!item.costDetails && (
+                                            <span className='bg-card/90 text-muted-foreground absolute top-2 right-2 rounded-md px-1.5 py-1 text-[10px]'>
+                                                费用未提供
+                                            </span>
+                                        )}
                                     </div>
 
-                                    <div className='space-y-1 rounded-b-md border border-t-0 border-neutral-700 bg-black p-2 text-xs text-white/60'>
-                                        <p title={`Generated on: ${new Date(item.timestamp).toLocaleString()}`}>
-                                            <span className='font-medium text-white/80'>Time:</span>{' '}
+                                    <div className='border-border text-muted-foreground flex flex-col gap-1.5 border-t p-3 text-[11px]'>
+                                        <p title={`生成时间： ${new Date(item.timestamp).toLocaleString()}`}>
+                                            <span className='text-foreground/85 font-medium'>耗时：</span>{' '}
                                             {formatDuration(item.durationMs)}
                                         </p>
-                                        <p>
-                                            <span className='font-medium text-white/80'>Model:</span> {model}
+                                        <p className='truncate' title={model}>
+                                            <span className='text-foreground/85 font-medium'>模型：</span> {model}
                                         </p>
                                         <p>
-                                            <span className='font-medium text-white/80'>Quality:</span> {item.quality}
+                                            <span className='text-foreground/85 font-medium'>画质：</span>{' '}
+                                            {QUALITY_LABELS[item.quality] ?? item.quality}
                                         </p>
                                         <p>
-                                            <span className='font-medium text-white/80'>BG:</span> {item.background}
+                                            <span className='text-foreground/85 font-medium'>背景：</span>{' '}
+                                            {BACKGROUND_LABELS[item.background] ?? item.background}
                                         </p>
                                         <p>
-                                            <span className='font-medium text-white/80'>Mod:</span> {item.moderation}
+                                            <span className='text-foreground/85 font-medium'>审核：</span>{' '}
+                                            {MODERATION_LABELS[item.moderation] ?? item.moderation}
                                         </p>
                                         <div className='mt-2 flex items-center gap-1'>
                                             <Dialog
@@ -407,41 +450,41 @@ function HistoryPanelImpl({
                                                     <Button
                                                         variant='outline'
                                                         size='sm'
-                                                        className='h-6 flex-grow border-white/20 px-2 py-1 text-xs text-white/70 hover:bg-white/10 hover:text-white'
+                                                        className='h-7 flex-grow px-2 text-[11px]'
                                                         onClick={() => setOpenPromptDialogTimestamp(itemKey)}>
-                                                        Show Prompt
+                                                        查看提示词
                                                     </Button>
                                                 </DialogTrigger>
-                                                <DialogContent className='border-neutral-700 bg-neutral-900 text-white sm:max-w-[625px]'>
+                                                <DialogContent className='border-border bg-card text-foreground max-h-[85vh] overflow-y-auto rounded-2xl sm:max-w-[625px]'>
                                                     <DialogHeader>
-                                                        <DialogTitle className='text-white'>Prompt</DialogTitle>
+                                                        <DialogTitle className='text-foreground'>提示词</DialogTitle>
                                                         <DialogDescription className='sr-only'>
-                                                            The full prompt used to generate this image batch.
+                                                            生成这组图片时使用的完整提示词。
                                                         </DialogDescription>
                                                     </DialogHeader>
-                                                    <div className='max-h-[400px] overflow-y-auto rounded-md border border-neutral-600 bg-neutral-800 p-3 py-4 text-sm text-neutral-300'>
-                                                        {item.prompt || 'No prompt recorded.'}
+                                                    <div className='border-border bg-muted/50 text-foreground/85 max-h-[400px] overflow-y-auto rounded-xl border p-4 text-sm leading-7'>
+                                                        {item.prompt || '未记录提示词。'}
                                                     </div>
                                                     <DialogFooter>
                                                         <Button
                                                             variant='outline'
                                                             size='sm'
                                                             onClick={() => handleCopy(item.prompt, itemKey)}
-                                                            className='border-neutral-600 text-neutral-300 hover:bg-neutral-700 hover:text-white'>
+                                                            className='rounded-lg'>
                                                             {copiedTimestamp === itemKey ? (
-                                                                <Check className='mr-2 h-4 w-4 text-green-400' />
+                                                                <Check data-icon='inline-start' />
                                                             ) : (
-                                                                <Copy className='mr-2 h-4 w-4' />
+                                                                <Copy data-icon='inline-start' />
                                                             )}
-                                                            {copiedTimestamp === itemKey ? 'Copied!' : 'Copy'}
+                                                            {copiedTimestamp === itemKey ? '已复制' : '复制'}
                                                         </Button>
                                                         <DialogClose asChild>
                                                             <Button
                                                                 type='button'
                                                                 variant='secondary'
                                                                 size='sm'
-                                                                className='bg-neutral-700 text-neutral-200 hover:bg-neutral-600'>
-                                                                Close
+                                                                className='rounded-lg'>
+                                                                关闭
                                                             </Button>
                                                         </DialogClose>
                                                     </DialogFooter>
@@ -454,39 +497,38 @@ function HistoryPanelImpl({
                                                 }}>
                                                 <DialogTrigger asChild>
                                                     <Button
-                                                        className='h-6 w-6 bg-red-700/60 text-white hover:bg-red-600/60'
+                                                        variant='ghost'
+                                                        size='icon'
+                                                        className='size-7'
                                                         onClick={(e) => {
                                                             e.stopPropagation();
                                                             onDeleteItemRequest(item);
                                                         }}
-                                                        aria-label='Delete history item'>
-                                                        <Trash2 size={14} />
+                                                        aria-label='删除这条历史记录'>
+                                                        <Trash2 />
                                                     </Button>
                                                 </DialogTrigger>
-                                                <DialogContent className='border-neutral-700 bg-neutral-900 text-white sm:max-w-md'>
+                                                <DialogContent className='border-border bg-card text-foreground max-h-[85vh] overflow-y-auto rounded-2xl sm:max-w-md'>
                                                     <DialogHeader>
-                                                        <DialogTitle className='text-white'>
-                                                            Confirm Deletion
-                                                        </DialogTitle>
-                                                        <DialogDescription className='pt-2 text-neutral-300'>
-                                                            Are you sure you want to delete this history entry? This
-                                                            will remove {item.images.length} image(s). This action
-                                                            cannot be undone.
+                                                        <DialogTitle className='text-foreground'>确认删除</DialogTitle>
+                                                        <DialogDescription className='text-muted-foreground pt-2'>
+                                                            确认删除这条历史记录及其 {item.images.length}{' '}
+                                                            张图片？删除后无法恢复。
                                                         </DialogDescription>
                                                     </DialogHeader>
-                                                    <div className='flex items-center space-x-2 py-2'>
+                                                    <div className='flex items-center gap-2 py-2'>
                                                         <Checkbox
                                                             id={`dont-ask-${item.timestamp}`}
                                                             checked={deletePreferenceDialogValue}
                                                             onCheckedChange={(checked) =>
                                                                 onDeletePreferenceDialogChange(!!checked)
                                                             }
-                                                            className='border-neutral-400 bg-white data-[state=checked]:border-neutral-700 data-[state=checked]:bg-white data-[state=checked]:text-black dark:border-neutral-500 dark:!bg-white'
+                                                            className='shrink-0'
                                                         />
                                                         <label
                                                             htmlFor={`dont-ask-${item.timestamp}`}
-                                                            className='text-sm leading-none font-medium text-neutral-300 peer-disabled:cursor-not-allowed peer-disabled:opacity-70'>
-                                                            Don&apos;t ask me again
+                                                            className='text-muted-foreground text-sm leading-none font-medium peer-disabled:cursor-not-allowed peer-disabled:opacity-70'>
+                                                            以后不再询问
                                                         </label>
                                                     </div>
                                                     <DialogFooter className='gap-2 sm:justify-end'>
@@ -495,16 +537,16 @@ function HistoryPanelImpl({
                                                             variant='outline'
                                                             size='sm'
                                                             onClick={onCancelDeletion}
-                                                            className='border-neutral-600 text-neutral-300 hover:bg-neutral-700 hover:text-white'>
-                                                            Cancel
+                                                            className='rounded-lg'>
+                                                            取消
                                                         </Button>
                                                         <Button
                                                             type='button'
                                                             variant='destructive'
                                                             size='sm'
                                                             onClick={onConfirmDeletion}
-                                                            className='bg-red-600 text-white hover:bg-red-500'>
-                                                            Delete
+                                                            className='rounded-lg'>
+                                                            删除
                                                         </Button>
                                                     </DialogFooter>
                                                 </DialogContent>

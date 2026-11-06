@@ -24,8 +24,8 @@ export function PasswordDialog({
     isOpen,
     onOpenChange,
     onSave,
-    title = 'Configure Password',
-    description
+    title = '设置访问密码',
+    description = '输入此工作台的访问密码，用于生成和删除图片。'
 }: PasswordDialogProps) {
     const [currentPassword, setCurrentPassword] = React.useState('');
     const inputRef = React.useRef<HTMLInputElement>(null);
@@ -46,10 +46,10 @@ export function PasswordDialog({
 
     return (
         <Dialog open={isOpen} onOpenChange={handleDialogClose}>
-            <DialogContent className='border-white/20 bg-black text-white sm:max-w-[425px]'>
+            <DialogContent className='rounded-2xl border-border bg-card text-foreground sm:max-w-[425px]'>
                 <DialogHeader>
-                    <DialogTitle className='text-white'>{title}</DialogTitle>
-                    {description && <DialogDescription className='text-white/60'>{description}</DialogDescription>}
+                    <DialogTitle className='text-foreground'>{title}</DialogTitle>
+                    {description && <DialogDescription className='text-[13px] leading-6 text-muted-foreground'>{description}</DialogDescription>}
                 </DialogHeader>
                 <div className='grid gap-4 py-4'>
                     <div className='grid grid-cols-1 items-center gap-4'>
@@ -57,10 +57,11 @@ export function PasswordDialog({
                             ref={inputRef}
                             id='password-input'
                             type='password'
-                            placeholder='Enter your password'
+                            aria-label='访问密码'
+                            placeholder='输入访问密码'
                             value={currentPassword}
                             onChange={(e) => setCurrentPassword(e.target.value)}
-                            className='col-span-1 border-white/20 bg-black text-white placeholder:text-white/40 focus:border-white/50 focus:ring-white/50'
+                            className='studio-input col-span-1 h-10 placeholder:text-muted-foreground'
                             onKeyDown={(e) => {
                                 if (e.key === 'Enter' && currentPassword.trim()) {
                                     e.preventDefault();
@@ -75,8 +76,8 @@ export function PasswordDialog({
                         type='button'
                         onClick={handleSave}
                         disabled={!currentPassword.trim()}
-                        className='bg-white px-6 text-black hover:bg-white/90 disabled:bg-white/10 disabled:text-white/40'>
-                        Save
+                        className='studio-primary rounded-lg px-6'>
+                        保存
                     </Button>
                 </DialogFooter>
             </DialogContent>

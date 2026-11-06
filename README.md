@@ -1,3 +1,9 @@
+# 本地中文版生图工作台
+
+本地运行与 Key 配置见 [中文启动说明](docs/local-setup.md)。运行 `npm ci`、`npm run dev` 后打开本机地址，在页面右上角“API 设置”中保存自己的 OpenAI API Key，即刻生效。支持石墨色浅色/深色主题。未配置 Key 时仍可查看界面。
+
+默认启动仅监听 `127.0.0.1`。在 IPv6 服务器上使用独立 HTTPS 入口，见 [IPv6 部署说明](docs/deploy-ipv6.md)。工作台按单人使用设计。变更和验证见 [开发记录](docs/dev-log.md)。
+
 # <img src="./public/favicon.svg" alt="Project Logo" width="30" height="30" style="vertical-align: middle; margin-right: 8px;"> GPT Image Playground
 
 A web-based playground to interact with OpenAI's GPT image models (`gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, and `gpt-image-2`) for generating and editing images.
@@ -102,16 +108,9 @@ If this variable is **not set** or has any other value, the application defaults
 
 **Note:** If `NEXT_PUBLIC_IMAGE_STORAGE_MODE` is not set, the application will automatically detect if it's running on Vercel (using the `VERCEL` or `NEXT_PUBLIC_VERCEL_ENV` environment variables) and default to `indexeddb` mode in that case. Otherwise (e.g., running locally), it defaults to `fs` mode. You can always explicitly set the variable to `fs` or `indexeddb` to override this automatic behavior.
 
-#### 🟡 (Optional) Use a Custom API Endpoint
+#### API endpoint in this local edition
 
-If you need to use an OpenAI-compatible API endpoint (e.g., a local model server or a different provider), you can specify its base URL using the `OPENAI_API_BASE_URL` environment variable in your `.env.local` file:
-
-```dotenv
-OPENAI_API_KEY=your_openai_api_key_here
-OPENAI_API_BASE_URL=your_compatible_api_endpoint_here
-```
-
-If `OPENAI_API_BASE_URL` is not set, the application will default to the standard OpenAI API endpoint.
+This edition always uses `https://api.openai.com/v1`. The upstream `OPENAI_API_BASE_URL` override is intentionally ignored. Use the page's API settings to save an official OpenAI key locally; see the Chinese setup guide above for persistence and environment fallback.
 
 ---
 

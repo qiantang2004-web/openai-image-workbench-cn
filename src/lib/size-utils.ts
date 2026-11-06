@@ -8,30 +8,30 @@ export const CUSTOM_SIZE_MAX_ASPECT = 3;
 
 export function validateCustomSize(width: number, height: number): SizeValidation {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-        return { valid: false, reason: 'Width and height must be positive numbers.' };
+        return { valid: false, reason: '宽度和高度必须是正数。' };
     }
     if (!Number.isInteger(width) || !Number.isInteger(height)) {
-        return { valid: false, reason: 'Width and height must be whole numbers.' };
+        return { valid: false, reason: '宽度和高度必须是整数。' };
     }
     if (width % CUSTOM_SIZE_EDGE_MULTIPLE !== 0 || height % CUSTOM_SIZE_EDGE_MULTIPLE !== 0) {
-        return { valid: false, reason: `Both edges must be multiples of ${CUSTOM_SIZE_EDGE_MULTIPLE}.` };
+        return { valid: false, reason: `宽度和高度必须是 ${CUSTOM_SIZE_EDGE_MULTIPLE} 的倍数。` };
     }
     if (width > CUSTOM_SIZE_MAX_EDGE || height > CUSTOM_SIZE_MAX_EDGE) {
-        return { valid: false, reason: `Maximum edge is ${CUSTOM_SIZE_MAX_EDGE}px.` };
+        return { valid: false, reason: `任意一边不得超过 ${CUSTOM_SIZE_MAX_EDGE} 像素。` };
     }
     const long = Math.max(width, height);
     const short = Math.min(width, height);
     if (long / short > CUSTOM_SIZE_MAX_ASPECT) {
-        return { valid: false, reason: `Aspect ratio (long:short) must be ≤ ${CUSTOM_SIZE_MAX_ASPECT}:1.` };
+        return { valid: false, reason: `长边与短边的比例不得超过 ${CUSTOM_SIZE_MAX_ASPECT}:1。` };
     }
     const pixels = width * height;
     if (pixels < CUSTOM_SIZE_MIN_PIXELS) {
-        return { valid: false, reason: `Total pixels must be at least ${CUSTOM_SIZE_MIN_PIXELS.toLocaleString()}.` };
+        return { valid: false, reason: `总像素数至少为 ${CUSTOM_SIZE_MIN_PIXELS.toLocaleString()}。` };
     }
     if (pixels > CUSTOM_SIZE_MAX_PIXELS) {
         return {
             valid: false,
-            reason: `Total pixels must be no more than ${CUSTOM_SIZE_MAX_PIXELS.toLocaleString()}.`
+            reason: `总像素数不得超过 ${CUSTOM_SIZE_MAX_PIXELS.toLocaleString()}。`
         };
     }
     return { valid: true };

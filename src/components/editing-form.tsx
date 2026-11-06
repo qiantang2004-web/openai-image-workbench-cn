@@ -1,27 +1,16 @@
 'use client';
 
+import { ComposerFooter, ComposerModel, ComposerPrompt, ComposerRequestOptions } from '@/components/composer-controls';
 import { ImageOptions } from '@/components/image-options';
 import { ModeToggle } from '@/components/mode-toggle';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
-import { Checkbox } from '@/components/ui/checkbox';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Slider } from '@/components/ui/slider';
-import { Textarea } from '@/components/ui/textarea';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import {
-    GPT_IMAGE_MODELS,
-    type GptImageModel,
-    type ImageBackground,
-    type ImageModeration,
-    type ImageOutputFormat,
-    type ImageQuality
-} from '@/lib/models';
+import { type GptImageModel, type ImageBackground, type ImageModeration, type ImageOutputFormat, type ImageQuality } from '@/lib/models';
 import { validateCustomSize, type SizePreset } from '@/lib/size-utils';
-import { Upload, Eraser, Save, Loader2, X, ScanEye, UploadCloud, Lock, LockOpen, HelpCircle } from 'lucide-react';
+import { Upload, Eraser, Save, X, ScanEye, UploadCloud } from 'lucide-react';
 import Image from 'next/image';
 import * as React from 'react';
 
@@ -369,7 +358,7 @@ export function EditingForm({
             const totalFiles = imageFiles.length + newFiles.length;
 
             if (totalFiles > maxImages) {
-                alert(`You can only select up to ${maxImages} images.`);
+                alert(`最多只能选择 ${maxImages} 张图片。`);
                 const allowedNewFiles = newFiles.slice(0, maxImages - imageFiles.length);
                 if (allowedNewFiles.length === 0) {
                     event.target.value = '';
@@ -414,7 +403,7 @@ export function EditingForm({
         }
 
         if (file.type !== 'image/png') {
-            alert('Invalid file type. Please upload a PNG file for the mask.');
+            alert('蒙版文件格式不正确，请上传 PNG 图片。');
             event.target.value = '';
             return;
         }
@@ -426,7 +415,7 @@ export function EditingForm({
         img.onload = () => {
             if (img.width !== editOriginalImageSize.width || img.height !== editOriginalImageSize.height) {
                 alert(
-                    `Mask dimensions (${img.width}x${img.height}) must match the source image dimensions (${editOriginalImageSize.width}x${editOriginalImageSize.height}).`
+                    `蒙版尺寸（${img.width}×${img.height}）必须与原图尺寸（${editOriginalImageSize.width}×${editOriginalImageSize.height}）一致。`
                 );
                 URL.revokeObjectURL(objectUrl);
                 event.target.value = '';
@@ -452,7 +441,7 @@ export function EditingForm({
         };
 
         img.onerror = () => {
-            alert('Failed to load the uploaded mask image to check dimensions.');
+            alert('无法读取上传的蒙版图片，请检查文件后重试。');
             URL.revokeObjectURL(objectUrl);
             event.target.value = '';
         };
@@ -463,11 +452,11 @@ export function EditingForm({
     const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
         event.preventDefault();
         if (imageFiles.length === 0) {
-            alert('Please select at least one image to edit.');
+            alert('请至少选择一张需要编辑的图片。');
             return;
         }
         if (editDrawnPoints.length > 0 && !editGeneratedMaskFile && !editIsMaskSaved) {
-            alert('Please save the mask you have drawn before submitting.');
+            alert('请先保存已绘制的蒙版，再提交编辑。');
             return;
         }
         if (customSizeInvalid) {
@@ -495,159 +484,28 @@ export function EditingForm({
     };
 
     const displayFileNames = (files: File[]) => {
-        if (files.length === 0) return 'No file selected.';
+        if (files.length === 0) return '尚未选择图片';
         if (files.length === 1) return files[0].name;
-        return `${files.length} files selected`;
+        return `已选择 ${files.length} 张图片`;
     };
 
     return (
-        <Card className='flex h-full w-full flex-col overflow-hidden rounded-lg border border-white/10 bg-black'>
-            <CardHeader className='flex items-start justify-between border-b border-white/10 pb-4'>
-                <div>
-                    <div className='flex items-center'>
-                        <CardTitle className='py-1 text-lg font-medium text-white'>Edit Image</CardTitle>
-                        {isPasswordRequiredByBackend && (
-                            <Button
-                                variant='ghost'
-                                size='icon'
-                                onClick={onOpenPasswordDialog}
-                                className='ml-2 text-white/60 hover:text-white'
-                                aria-label='Configure Password'>
-                                {clientPasswordHash ? <Lock className='h-4 w-4' /> : <LockOpen className='h-4 w-4' />}
-                            </Button>
-                        )}
-                    </div>
-                    <CardDescription className='mt-1 text-white/60'>
-                        Modify an existing image with a text prompt.
-                    </CardDescription>
-                </div>
+        <Card className='studio-panel flex h-full min-h-0 w-full flex-col gap-0 overflow-hidden rounded-2xl py-0'>
+            <CardHeader className='shrink-0 grid-rows-1 gap-0 px-4 pt-4 pb-3'>
+                <CardTitle className='sr-only'>参考图与编辑</CardTitle>
                 <ModeToggle currentMode={currentMode} onModeChange={onModeChange} />
             </CardHeader>
-            <form onSubmit={handleSubmit} className='flex h-full flex-1 flex-col overflow-hidden'>
-                <CardContent className='flex-1 space-y-5 overflow-y-auto p-4'>
-                    <div className='space-y-1.5'>
-                        <Label htmlFor='edit-model-select' className='text-white'>
-                            Model
-                        </Label>
-                        <div className='flex items-center gap-4'>
-                            <Select
-                                value={editModel}
-                                onValueChange={(value) => setEditModel(value as GptImageModel)}
-                                disabled={isLoading}>
-                                <SelectTrigger
-                                    id='edit-model-select'
-                                    className='w-[220px] rounded-md border border-white/20 bg-black text-white focus:border-white/50 focus:ring-white/50'>
-                                    <SelectValue placeholder='Select model' />
-                                </SelectTrigger>
-                                <SelectContent className='border-white/20 bg-black text-white'>
-                                    {GPT_IMAGE_MODELS.map((id) => (
-                                        <SelectItem key={id} value={id} className='focus:bg-white/10'>
-                                            {id}
-                                        </SelectItem>
-                                    ))}
-                                </SelectContent>
-                            </Select>
-                            <Tooltip>
-                                <TooltipTrigger asChild>
-                                    <div className='flex items-center gap-2'>
-                                        <Checkbox
-                                            id='edit-enable-streaming'
-                                            checked={enableStreaming}
-                                            onCheckedChange={(checked) => setEnableStreaming(!!checked)}
-                                            disabled={isLoading || editN[0] > 1}
-                                            className='border-white/40 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:border-white data-[state=checked]:bg-white data-[state=checked]:text-black'
-                                        />
-                                        <Label
-                                            htmlFor='edit-enable-streaming'
-                                            className={`text-sm ${editN[0] > 1 ? 'cursor-not-allowed text-white/40' : 'cursor-pointer text-white/80'}`}>
-                                            Enable Streaming
-                                        </Label>
-                                    </div>
-                                </TooltipTrigger>
-                                <TooltipContent className='max-w-[250px]'>
-                                    {editN[0] > 1
-                                        ? 'Streaming is only supported when generating a single image (n=1).'
-                                        : 'Shows partial preview images as they are generated, providing a more interactive experience.'}
-                                </TooltipContent>
-                            </Tooltip>
-                        </div>
-                    </div>
-
-                    {enableStreaming && (
-                        <div className='space-y-3'>
-                            <div className='flex items-center gap-2'>
-                                <Label className='text-white'>Preview Images</Label>
-                                <Tooltip>
-                                    <TooltipTrigger asChild>
-                                        <HelpCircle className='h-4 w-4 cursor-help text-white/40 hover:text-white/60' />
-                                    </TooltipTrigger>
-                                    <TooltipContent className='max-w-[250px]'>
-                                        Each preview image adds ~$0.003 to the cost (100 additional output tokens).
-                                    </TooltipContent>
-                                </Tooltip>
-                            </div>
-                            <RadioGroup
-                                value={String(partialImages)}
-                                onValueChange={(value) => setPartialImages(Number(value) as 1 | 2 | 3)}
-                                disabled={isLoading}
-                                className='flex gap-x-5'>
-                                <div className='flex items-center space-x-2'>
-                                    <RadioGroupItem
-                                        value='1'
-                                        id='edit-partial-1'
-                                        className='border-white/40 text-white data-[state=checked]:border-white data-[state=checked]:text-white'
-                                    />
-                                    <Label htmlFor='edit-partial-1' className='cursor-pointer text-white/80'>
-                                        1
-                                    </Label>
-                                </div>
-                                <div className='flex items-center space-x-2'>
-                                    <RadioGroupItem
-                                        value='2'
-                                        id='edit-partial-2'
-                                        className='border-white/40 text-white data-[state=checked]:border-white data-[state=checked]:text-white'
-                                    />
-                                    <Label htmlFor='edit-partial-2' className='cursor-pointer text-white/80'>
-                                        2
-                                    </Label>
-                                </div>
-                                <div className='flex items-center space-x-2'>
-                                    <RadioGroupItem
-                                        value='3'
-                                        id='edit-partial-3'
-                                        className='border-white/40 text-white data-[state=checked]:border-white data-[state=checked]:text-white'
-                                    />
-                                    <Label htmlFor='edit-partial-3' className='cursor-pointer text-white/80'>
-                                        3
-                                    </Label>
-                                </div>
-                            </RadioGroup>
-                        </div>
-                    )}
-
-                    <div className='space-y-1.5'>
-                        <Label htmlFor='edit-prompt' className='text-white'>
-                            Prompt
-                        </Label>
-                        <Textarea
-                            id='edit-prompt'
-                            placeholder='e.g., Add a party hat to the main subject'
-                            value={editPrompt}
-                            onChange={(e) => setEditPrompt(e.target.value)}
-                            required
-                            disabled={isLoading}
-                            className='min-h-[80px] rounded-md border border-white/20 bg-black text-white placeholder:text-white/40 focus:border-white/50 focus:ring-white/50'
-                        />
-                    </div>
-
-                    <div className='space-y-2'>
-                        <Label className='text-white'>Source Image(s) [Max: {maxImages}]</Label>
+            <form onSubmit={handleSubmit} className='flex min-h-0 flex-1 flex-col'>
+                <CardContent className='flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3 lg:overflow-y-auto'>
+                    <ComposerPrompt id='edit-prompt' mode='edit' value={editPrompt} onChange={setEditPrompt} disabled={isLoading} />
+                    <div className='flex flex-col gap-2'>
+                        <Label className='text-[13px] font-medium text-foreground'>参考图片（最多 {maxImages} 张）</Label>
                         <Label
                             htmlFor='image-files-input'
-                            className='flex h-10 w-full cursor-pointer items-center justify-between rounded-md border border-white/20 bg-black px-3 py-2 text-sm transition-colors hover:bg-white/5'>
-                            <span className='truncate pr-2 text-white/60'>{displayFileNames(imageFiles)}</span>
-                            <span className='flex shrink-0 items-center gap-1.5 rounded-md bg-white/10 px-3 py-1 text-xs font-medium text-white/80 hover:bg-white/20'>
-                                <Upload className='h-3 w-3' /> Browse...
+                            className='flex min-h-20 w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-surface-subtle px-3 py-2 text-sm transition-colors hover:bg-accent'>
+                            <span className='max-w-full truncate pr-2 text-muted-foreground'>{displayFileNames(imageFiles)}</span>
+                            <span className='flex shrink-0 items-center gap-1.5 rounded-md bg-muted px-3 py-1 text-xs font-medium text-secondary-foreground hover:bg-accent'>
+                                <Upload className='h-3 w-3' /> 选择图片
                             </span>
                         </Label>
                         <Input
@@ -660,24 +518,24 @@ export function EditingForm({
                             className='sr-only'
                         />
                         {sourceImagePreviewUrls.length > 0 && (
-                            <div className='flex space-x-2 overflow-x-auto pt-2'>
+                            <div className='flex gap-2 overflow-x-auto pt-2'>
                                 {sourceImagePreviewUrls.map((url, index) => (
                                     <div key={url} className='relative shrink-0'>
                                         <Image
                                             src={url}
-                                            alt={`Source preview ${index + 1}`}
+                                            alt={`第 ${index + 1} 张参考图片预览`}
                                             width={80}
                                             height={80}
-                                            className='rounded border border-white/10 object-cover'
+                                            className='rounded border border-border object-cover'
                                             unoptimized
                                         />
                                         <Button
                                             type='button'
                                             variant='destructive'
                                             size='icon'
-                                            className='absolute top-0 right-0 h-5 w-5 translate-x-1/3 -translate-y-1/3 transform rounded-full bg-red-600 p-0.5 text-white hover:bg-red-700'
+                                            className='absolute top-0 right-0 h-5 w-5 translate-x-1/3 -translate-y-1/3 transform rounded-full bg-destructive p-0.5 text-destructive-foreground hover:bg-destructive/90'
                                             onClick={() => handleRemoveImage(index)}
-                                            aria-label={`Remove image ${index + 1}`}>
+                                            aria-label={`移除第 ${index + 1} 张图片`}>
                                             <X className='h-3 w-3' />
                                         </Button>
                                     </div>
@@ -686,41 +544,40 @@ export function EditingForm({
                         )}
                     </div>
 
-                    <div className='space-y-3'>
-                        <Label className='block text-white'>Mask</Label>
+                    <div className='flex flex-col gap-2'>
+                        <Label className='text-[13px] font-medium text-foreground'>蒙版</Label>
                         <Button
                             type='button'
                             variant='outline'
                             size='sm'
                             onClick={() => setEditShowMaskEditor(!editShowMaskEditor)}
                             disabled={isLoading || !editOriginalImageSize}
-                            className='w-full justify-start border-white/20 px-3 text-white/80 hover:bg-white/10 hover:text-white'>
+                            className='w-full justify-start border-border px-3 text-secondary-foreground hover:bg-accent hover:text-foreground'>
                             {editShowMaskEditor
-                                ? 'Close Mask Editor'
+                                ? '关闭蒙版编辑器'
                                 : editGeneratedMaskFile
-                                  ? 'Edit Saved Mask'
-                                  : 'Create Mask'}
+                                  ? '编辑已保存的蒙版'
+                                  : '创建蒙版'}
                             {editIsMaskSaved && !editShowMaskEditor && (
-                                <span className='ml-auto text-xs text-green-400'>(Saved)</span>
+                                <span className='ml-auto text-xs text-foreground'>（已保存）</span>
                             )}
                             <ScanEye className='mt-0.5' />
                         </Button>
 
                         {editShowMaskEditor && firstImagePreviewUrl && editOriginalImageSize && (
-                            <div className='space-y-3 rounded-md border border-white/20 bg-black p-3'>
-                                <p className='text-xs text-white/60'>
-                                    Draw on the image below to mark areas for editing (drawn areas become transparent in
-                                    the mask).
+                            <div className='flex flex-col gap-3 rounded-lg border border-border bg-surface-subtle p-3'>
+                                <p className='text-xs text-muted-foreground'>
+                                    在下方图片上涂抹需要修改的区域，涂抹部分会在蒙版中变为透明。
                                 </p>
                                 <div
-                                    className='relative mx-auto w-full overflow-hidden rounded border border-white/10'
+                                    className='relative mx-auto w-full overflow-hidden rounded border border-border'
                                     style={{
                                         maxWidth: `min(100%, ${editOriginalImageSize.width}px)`,
                                         aspectRatio: `${editOriginalImageSize.width} / ${editOriginalImageSize.height}`
                                     }}>
                                     <Image
                                         src={firstImagePreviewUrl}
-                                        alt='Image preview for masking'
+                                        alt='用于绘制蒙版的原图'
                                         width={editOriginalImageSize.width}
                                         height={editOriginalImageSize.height}
                                         className='block h-auto w-full'
@@ -728,6 +585,7 @@ export function EditingForm({
                                     />
                                     <canvas
                                         ref={canvasRef}
+                                        aria-label='涂抹需要编辑的区域，也可使用下方按钮上传蒙版'
                                         width={editOriginalImageSize.width}
                                         height={editOriginalImageSize.height}
                                         className='absolute top-0 left-0 h-full w-full cursor-crosshair'
@@ -741,9 +599,9 @@ export function EditingForm({
                                     />
                                 </div>
                                 <div className='grid grid-cols-1 gap-4 pt-2'>
-                                    <div className='space-y-2'>
-                                        <Label htmlFor='brush-size-slider' className='text-sm text-white'>
-                                            Brush Size: {editBrushSize[0]}px
+                                    <div className='flex flex-col gap-2'>
+                                        <Label htmlFor='brush-size-slider' className='text-sm text-foreground'>
+                                            画笔大小：{editBrushSize[0]} 像素
                                         </Label>
                                         <Slider
                                             id='brush-size-slider'
@@ -753,27 +611,28 @@ export function EditingForm({
                                             value={editBrushSize}
                                             onValueChange={setEditBrushSize}
                                             disabled={isLoading}
-                                            className='mt-1 [&>button]:border-black [&>button]:bg-white [&>button]:ring-offset-black [&>span:first-child]:h-1 [&>span:first-child>span]:bg-white'
+                                            className='mt-1'
                                         />
                                     </div>
                                 </div>
-                                <div className='flex items-center justify-between gap-2 pt-3'>
+                                <div className='flex flex-wrap items-center justify-between gap-2 pt-3'>
                                     <Button
                                         type='button'
                                         variant='outline'
                                         size='sm'
                                         onClick={() => maskInputRef.current?.click()}
                                         disabled={isLoading || !editOriginalImageSize}
-                                        className='mr-auto border-white/20 text-white/80 hover:bg-white/10 hover:text-white'>
-                                        <UploadCloud className='mr-1.5 h-4 w-4' /> Upload Mask
+                                        className='mr-auto border-border text-secondary-foreground hover:bg-accent hover:text-foreground'>
+                                        <UploadCloud className='mr-1.5 h-4 w-4' /> 上传蒙版
                                     </Button>
                                     <Input
                                         ref={maskInputRef}
                                         id='mask-file-input'
+                                        aria-label='上传 PNG 蒙版'
                                         type='file'
                                         accept='image/png'
                                         onChange={handleMaskFileChange}
-                                        className='sr-only'
+                                        className='hidden'
                                     />
                                     <div className='flex gap-2'>
                                         <Button
@@ -782,8 +641,8 @@ export function EditingForm({
                                             size='sm'
                                             onClick={handleClearMask}
                                             disabled={isLoading}
-                                            className='border-white/20 text-white/80 hover:bg-white/10 hover:text-white'>
-                                            <Eraser className='mr-1.5 h-4 w-4' /> Clear
+                                            className='border-border text-secondary-foreground hover:bg-accent hover:text-foreground'>
+                                            <Eraser className='mr-1.5 h-4 w-4' /> 清空
                                         </Button>
                                         <Button
                                             type='button'
@@ -791,22 +650,22 @@ export function EditingForm({
                                             size='sm'
                                             onClick={generateAndSaveMask}
                                             disabled={isLoading || editDrawnPoints.length === 0}
-                                            className='bg-white text-black hover:bg-white/90 disabled:opacity-50'>
-                                            <Save className='mr-1.5 h-4 w-4' /> Save Mask
+                                            className='studio-primary disabled:opacity-50'>
+                                            <Save className='mr-1.5 h-4 w-4' /> 保存蒙版
                                         </Button>
                                     </div>
                                 </div>
                                 {editMaskPreviewUrl && (
-                                    <div className='mt-3 border-t border-white/10 pt-3 text-center'>
-                                        <Label className='mb-1.5 block text-sm text-white'>
-                                            Generated Mask Preview:
+                                    <div className='mt-3 border-t border-border pt-3 text-center'>
+                                        <Label className='mb-1.5 block text-sm text-foreground'>
+                                            蒙版预览：
                                         </Label>
-                                        <div className='inline-block rounded border border-gray-300 bg-white p-1'>
+                                        <div className='studio-transparency inline-block rounded border border-border p-1'>
                                             <Image
                                                 src={editMaskPreviewUrl}
-                                                alt='Generated mask preview'
-                                                width={0}
-                                                height={134}
+                                                alt='已生成的蒙版预览'
+                                                width={editOriginalImageSize?.width || 134}
+                                                height={editOriginalImageSize?.height || 134}
                                                 className='block max-w-full'
                                                 style={{ width: 'auto', height: '134px' }}
                                                 unoptimized
@@ -815,36 +674,21 @@ export function EditingForm({
                                     </div>
                                 )}
                                 {editIsMaskSaved && !editMaskPreviewUrl && (
-                                    <p className='pt-1 text-center text-xs text-yellow-400'>
-                                        Generating mask preview...
+                                    <p className='pt-1 text-center text-xs text-warning'>
+                                        正在生成蒙版预览…
                                     </p>
                                 )}
                                 {editIsMaskSaved && editMaskPreviewUrl && (
-                                    <p className='pt-1 text-center text-xs text-green-400'>Mask saved successfully!</p>
+                                    <p className='pt-1 text-center text-xs text-foreground'>蒙版已保存</p>
                                 )}
                             </div>
                         )}
                         {!editShowMaskEditor && editGeneratedMaskFile && (
-                            <p className='pt-1 text-xs text-green-400'>Mask applied: {editGeneratedMaskFile.name}</p>
+                            <p className='pt-1 text-xs text-foreground'>已应用蒙版： {editGeneratedMaskFile.name}</p>
                         )}
                     </div>
 
-                    <div className='space-y-2'>
-                        <Label htmlFor='edit-n-slider' className='text-white'>
-                            Number of Images: {editN[0]}
-                        </Label>
-                        <Slider
-                            id='edit-n-slider'
-                            min={1}
-                            max={10}
-                            step={1}
-                            value={editN}
-                            onValueChange={setEditN}
-                            disabled={isLoading}
-                            className='mt-3 [&>button]:border-black [&>button]:bg-white [&>button]:ring-offset-black [&>span:first-child]:h-1 [&>span:first-child>span]:bg-white'
-                        />
-                    </div>
-
+                    <ComposerModel id='edit-model-select' value={editModel} onChange={setEditModel} disabled={isLoading} />
                     <ImageOptions
                         idPrefix='edit'
                         model={editModel}
@@ -866,17 +710,18 @@ export function EditingForm({
                         setCompression={setEditCompression}
                         moderation={editModeration}
                         setModeration={setEditModeration}
+                        advancedContent={
+                            <ComposerRequestOptions idPrefix='edit' n={editN} setN={setEditN}
+                                enableStreaming={enableStreaming} setEnableStreaming={setEnableStreaming}
+                                partialImages={partialImages} setPartialImages={setPartialImages}
+                                disabled={isLoading} passwordRequired={isPasswordRequiredByBackend}
+                                hasPassword={!!clientPasswordHash} onOpenPassword={onOpenPasswordDialog} />
+                        }
                     />
                 </CardContent>
-                <CardFooter className='border-t border-white/10 p-4'>
-                    <Button
-                        type='submit'
-                        disabled={isLoading || !editPrompt || imageFiles.length === 0 || customSizeInvalid}
-                        className='flex w-full items-center justify-center gap-2 rounded-md bg-white text-black hover:bg-white/90 disabled:bg-white/10 disabled:text-white/40'>
-                        {isLoading && <Loader2 className='h-4 w-4 animate-spin' />}
-                        {isLoading ? 'Editing...' : 'Edit Image'}
-                    </Button>
-                </CardFooter>
+                <ComposerFooter outputFormat={editOutputFormat} background={editBackground} count={editN[0]}
+                    mode='edit' isLoading={isLoading}
+                    disabled={isLoading || !editPrompt.trim() || imageFiles.length === 0 || customSizeInvalid} />
             </form>
         </Card>
     );

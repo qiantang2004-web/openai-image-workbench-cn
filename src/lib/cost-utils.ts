@@ -22,20 +22,30 @@ export type ModelRates = {
     imageOutputPerMillion: number;
 };
 
-const CURRENT_MODEL_RATES: ModelRates = { textInputPerMillion: 5, imageInputPerMillion: 8, imageOutputPerMillion: 30 };
+/**
+ * Standard (not Batch) Images API rates, checked on 2026-11-05.
+ * https://developers.openai.com/api/docs/pricing.md
+ * The three selectable models currently share the same Standard token rates.
+ * GPT Image 2's $2.50 / $4 / $15 row is Batch pricing, not a cheaper Standard tier.
+ * Direct Images API calls do not receive the Responses API's cached-input discount.
+ * This is a local estimate, not an account balance or an authoritative invoice.
+ */
+const STANDARD_IMAGE_RATES: ModelRates = { textInputPerMillion: 5, imageInputPerMillion: 8, imageOutputPerMillion: 30 };
 
-// Retired models keep their rows so stored history entries still show the cost breakdown they were billed at.
+// Older rows only support the breakdown of previously stored history; no new calls use these models.
 const MODEL_RATES: Record<HistoryGptImageModel, ModelRates> = {
-    'gpt-image-2.5-flare': CURRENT_MODEL_RATES,
-    'gpt-image-2.5-sunburst': CURRENT_MODEL_RATES,
-    'gpt-image-2': CURRENT_MODEL_RATES,
+    'gpt-image-2.5-flare': STANDARD_IMAGE_RATES,
+    'gpt-image-2.5-sunburst': STANDARD_IMAGE_RATES,
+    'gpt-image-2': STANDARD_IMAGE_RATES,
     'gpt-image-1.5': { textInputPerMillion: 5, imageInputPerMillion: 8, imageOutputPerMillion: 32 },
     'gpt-image-1': { textInputPerMillion: 5, imageInputPerMillion: 10, imageOutputPerMillion: 40 },
     'gpt-image-1-mini': { textInputPerMillion: 2, imageInputPerMillion: 2.5, imageOutputPerMillion: 8 }
 };
 
-export function getModelRates(model: HistoryGptImageModel): ModelRates {
-    return MODEL_RATES[model];
+export function getModelRates(model: HistoryGptImageModel): ModelRates;
+export function getModelRates(model: string): ModelRates | undefined;
+export function getModelRates(model: string): ModelRates | undefined {
+    return Object.hasOwn(MODEL_RATES, model) ? MODEL_RATES[model as HistoryGptImageModel] : undefined;
 }
 
 export function tokensToUsd(tokens: number, perMillion: number): number {
@@ -49,34 +59,37 @@ export function tokensToUsd(tokens: number, perMillion: number): number {
  * @returns CostDetails object or null if usage data is invalid.
  */
 export function calculateApiCost(usage: ApiUsage | undefined | null, model: GptImageModel): CostDetails | null {
-    if (!usage || !usage.input_tokens_details || usage.output_tokens === undefined || usage.output_tokens === null) {
-        console.warn('Invalid or missing usage data for cost calculation:', usage);
+    if (!usage || !usage.input_tokens_details) {
         return null;
     }
 
-    const textInT = usage.input_tokens_details.text_tokens ?? 0;
-    const imgInT = usage.input_tokens_details.image_tokens ?? 0;
-    const imgOutT = usage.output_tokens ?? 0;
+    const textInT = usage.input_tokens_details.text_tokens;
+    const imgInT = usage.input_tokens_details.image_tokens;
+    const imgOutT = usage.output_tokens;
 
-    // Basic validation for token types
-    if (typeof textInT !== 'number' || typeof imgInT !== 'number' || typeof imgOutT !== 'number') {
-        console.error('Invalid token types in usage data:', usage);
+    // Missing token categories are unknown, not zero. Reject malformed upstream data
+    // so an incomplete response cannot silently understate a request's cost.
+    if (!isTokenCount(textInT) || !isTokenCount(imgInT) || !isTokenCount(imgOutT)) {
         return null;
     }
 
     const rates = getModelRates(model);
+    if (!rates) return null;
+
     const costUSD =
         tokensToUsd(textInT, rates.textInputPerMillion) +
         tokensToUsd(imgInT, rates.imageInputPerMillion) +
         tokensToUsd(imgOutT, rates.imageOutputPerMillion);
 
-    // Round to 4 decimal places
-    const costRounded = Math.round(costUSD * 10000) / 10000;
-
     return {
-        estimated_cost_usd: costRounded,
+        // Preserve sub-cent precision for totals; only the UI should round for display.
+        estimated_cost_usd: costUSD,
         text_input_tokens: textInT,
         image_input_tokens: imgInT,
         image_output_tokens: imgOutT
     };
+}
+
+function isTokenCount(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }

@@ -1,0 +1,17 @@
+**
+!deploy/
+!deploy/ipv6/
+!deploy/ipv6/Dockerfile
+!package.json
+!package-lock.json
+!next.config.ts
+!tsconfig.json
+!postcss.config.mjs
+!LICENSE
+!public/
+!public/**
+!src/
+!src/**
+**/.env*
+**/.local
+**/generated-images

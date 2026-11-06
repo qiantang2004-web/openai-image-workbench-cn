@@ -1,51 +1,19 @@
 'use client';
 
+import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Slider } from '@/components/ui/slider';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import {
-    EXTENDED_QUALITIES,
-    supportsExtendedQuality,
-    type GptImageModel,
-    type ImageBackground,
-    type ImageModeration,
-    type ImageOutputFormat,
-    type ImageQuality
-} from '@/lib/models';
-import {
-    CUSTOM_SIZE_EDGE_MULTIPLE,
-    CUSTOM_SIZE_MAX_ASPECT,
-    CUSTOM_SIZE_MAX_EDGE,
-    CUSTOM_SIZE_MAX_PIXELS,
-    CUSTOM_SIZE_MIN_PIXELS,
-    getPresetTooltip,
-    type SizePreset,
-    type SizeValidation
-} from '@/lib/size-utils';
-import {
-    BrickWall,
-    Eraser,
-    FileImage,
-    RectangleHorizontal,
-    RectangleVertical,
-    ShieldAlert,
-    ShieldCheck,
-    Sparkles,
-    Square,
-    SquareDashed,
-    Tally1,
-    Tally2,
-    Tally3,
-    Tally4,
-    Tally5
-} from 'lucide-react';
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { EXTENDED_QUALITIES, supportsExtendedQuality, type GptImageModel, type ImageBackground, type ImageModeration, type ImageOutputFormat, type ImageQuality } from '@/lib/models';
+import { CUSTOM_SIZE_EDGE_MULTIPLE, CUSTOM_SIZE_MAX_EDGE, getPresetTooltip, type SizePreset, type SizeValidation } from '@/lib/size-utils';
+import { ChevronDown, RectangleHorizontal, RectangleVertical, Scan, Square } from 'lucide-react';
 import * as React from 'react';
 
 type ImageOptionsProps = {
     /** Prefix for every element id, so the generate and edit forms (both mounted) never share an id. */
     idPrefix: string;
+    advancedContent?: React.ReactNode;
     model: GptImageModel;
     disabled: boolean;
     size: SizePreset;
@@ -67,63 +35,53 @@ type ImageOptionsProps = {
     setModeration: React.Dispatch<React.SetStateAction<ImageModeration>>;
 };
 
-const RadioItemWithIcon = ({
-    value,
-    id,
-    label,
-    Icon
-}: {
-    value: string;
-    id: string;
-    label: string;
-    Icon: React.ElementType;
-}) => (
-    <div className='flex items-center space-x-2'>
-        <RadioGroupItem
-            value={value}
-            id={id}
-            className='border-white/40 text-white data-[state=checked]:border-white data-[state=checked]:text-white'
-        />
-        <Label htmlFor={id} className='flex cursor-pointer items-center gap-2 text-base text-white/80'>
-            <Icon className='h-5 w-5 text-white/60' />
-            {label}
-        </Label>
-    </div>
-);
+const SIZE_OPTIONS = [
+    { value: 'auto', label: '自动', Icon: Scan },
+    { value: 'square', label: '1:1', Icon: Square },
+    { value: 'landscape', label: '3:2', Icon: RectangleHorizontal },
+    { value: 'portrait', label: '2:3', Icon: RectangleVertical }
+] as const;
 
-const SIZE_PRESETS: { value: SizePreset; label: string; Icon: React.ElementType }[] = [
-    { value: 'square', label: 'Square', Icon: Square },
-    { value: 'landscape', label: 'Landscape', Icon: RectangleHorizontal },
-    { value: 'portrait', label: 'Portrait', Icon: RectangleVertical }
-];
+const QUALITY_OPTIONS = [
+    { value: 'auto', label: '自动' },
+    { value: 'low', label: '低' },
+    { value: 'medium', label: '中' },
+    { value: 'high', label: '高' },
+    { value: 'xhigh', label: '超高' },
+    { value: 'max', label: '最高' }
+] as const;
+
+function OptionSegments({ label, value, onChange, options, disabled }: {
+    label: string;
+    value: string;
+    onChange: (value: string) => void;
+    options: readonly { value: string; label: string }[];
+    disabled: boolean;
+}) {
+    return (
+        <ToggleGroup type='single' value={value} onValueChange={(next) => next && onChange(next)}
+            disabled={disabled} aria-label={label} className='w-full gap-0 rounded-lg border border-border bg-secondary p-0.5'>
+            {options.map((option) => (
+                <ToggleGroupItem key={option.value} value={option.value} aria-label={option.label}
+                    className='h-8 min-w-0 rounded-md! px-1 text-xs font-normal text-muted-foreground hover:bg-accent hover:text-foreground data-[state=on]:bg-selected data-[state=on]:text-selected-foreground data-[state=on]:ring-1 data-[state=on]:ring-selected-border'>
+                    {option.label}
+                </ToggleGroupItem>
+            ))}
+        </ToggleGroup>
+    );
+}
 
 export function ImageOptions({
-    idPrefix,
-    model,
-    disabled,
-    size,
-    setSize,
-    customWidth,
-    setCustomWidth,
-    customHeight,
-    setCustomHeight,
-    sizeValidation,
-    quality,
-    setQuality,
-    background,
-    setBackground,
-    outputFormat,
-    setOutputFormat,
-    compression,
-    setCompression,
-    moderation,
-    setModeration
+    idPrefix, model, disabled, size, setSize, customWidth, setCustomWidth,
+    customHeight, setCustomHeight, sizeValidation, quality, setQuality,
+    background, setBackground, outputFormat, setOutputFormat, compression,
+    setCompression, moderation, setModeration, advancedContent
 }: ImageOptionsProps) {
     const id = (suffix: string) => `${idPrefix}-${suffix}`;
     const showExtendedQuality = supportsExtendedQuality(model);
     const showCompression = outputFormat === 'jpeg' || outputFormat === 'webp';
 
-    // xhigh/max only exist on gpt-image-2.5; reset when switching to a model that rejects them
+    // Keep this component mounted when advanced settings are collapsed.
     React.useEffect(() => {
         if (!showExtendedQuality && EXTENDED_QUALITIES.includes(quality)) {
             setQuality('auto');
@@ -132,165 +90,93 @@ export function ImageOptions({
 
     return (
         <>
-            <div className='space-y-3'>
-                <Label className='block text-white'>Size</Label>
-                <RadioGroup
-                    value={size}
-                    onValueChange={(value) => setSize(value as SizePreset)}
-                    disabled={disabled}
-                    className='flex flex-wrap gap-x-5 gap-y-3'>
-                    <RadioItemWithIcon value='auto' id={id('size-auto')} label='Auto' Icon={Sparkles} />
-                    <RadioItemWithIcon value='custom' id={id('size-custom')} label='Custom' Icon={SquareDashed} />
-                    {SIZE_PRESETS.map(({ value, label, Icon }) => (
-                        <Tooltip key={value}>
-                            <TooltipTrigger asChild>
-                                <div>
-                                    <RadioItemWithIcon
-                                        value={value}
-                                        id={id(`size-${value}`)}
-                                        label={label}
-                                        Icon={Icon}
-                                    />
-                                </div>
-                            </TooltipTrigger>
-                            <TooltipContent>{getPresetTooltip(value)}</TooltipContent>
-                        </Tooltip>
+            <div className='flex flex-col gap-2'>
+                <div className='flex items-center justify-between'>
+                    <span className='text-[13px] font-medium text-foreground'>画面尺寸</span>
+                    <Button type='button' variant='ghost' size='sm' disabled={disabled}
+                        onClick={() => setSize(size === 'custom' ? 'auto' : 'custom')}
+                        aria-expanded={size === 'custom'} aria-controls={id('custom-size')}
+                        className='h-auto px-0 py-0.5 text-[11px] font-normal text-muted-foreground hover:bg-transparent hover:text-primary'>
+                        {size === 'custom' ? '收起自定义' : '自定义'}
+                    </Button>
+                </div>
+                <ToggleGroup type='single' value={size} onValueChange={(value) => value && setSize(value as SizePreset)}
+                    disabled={disabled} aria-label='画面尺寸' className='grid w-full grid-cols-4 gap-2'>
+                    {SIZE_OPTIONS.map(({ value, label, Icon }) => (
+                        <ToggleGroupItem key={value} value={value} aria-label={value === 'auto' ? '自动尺寸' : `${label} 画面尺寸`}
+                            title={getPresetTooltip(value) ?? '由模型决定适合的尺寸'}
+                            className='h-[58px] flex-col gap-1 rounded-lg! border border-border bg-secondary px-1 text-xs font-normal text-muted-foreground hover:border-selected-border hover:bg-accent hover:text-foreground data-[state=on]:border-selected-border data-[state=on]:bg-selected data-[state=on]:text-selected-foreground data-[state=on]:ring-1 data-[state=on]:ring-selected-border/20'>
+                            <Icon className='size-4.5' />
+                            {label}
+                        </ToggleGroupItem>
                     ))}
-                </RadioGroup>
+                </ToggleGroup>
                 {size === 'custom' && (
-                    <div className='space-y-2 rounded-md border border-white/10 bg-white/5 p-3'>
-                        <div className='flex items-center gap-3'>
-                            <div className='flex-1 space-y-1'>
-                                <Label htmlFor={id('custom-width')} className='text-xs text-white/70'>
-                                    Width (px)
-                                </Label>
-                                <Input
-                                    id={id('custom-width')}
-                                    type='number'
-                                    min={CUSTOM_SIZE_EDGE_MULTIPLE}
-                                    max={CUSTOM_SIZE_MAX_EDGE}
-                                    step={CUSTOM_SIZE_EDGE_MULTIPLE}
-                                    value={customWidth}
-                                    onChange={(e) => setCustomWidth(parseInt(e.target.value, 10) || 0)}
-                                    disabled={disabled}
-                                    className='rounded-md border border-white/20 bg-black text-white focus:border-white/50 focus:ring-white/50'
-                                />
+                    <div id={id('custom-size')} className='flex flex-col gap-2.5 rounded-lg border border-border bg-surface-subtle p-3'>
+                        <div className='grid grid-cols-2 gap-3'>
+                            <div className='flex flex-col gap-1.5'>
+                                <Label htmlFor={id('custom-width')} className='text-xs text-muted-foreground'>宽度（像素）</Label>
+                                <Input id={id('custom-width')} type='number' min={CUSTOM_SIZE_EDGE_MULTIPLE} max={CUSTOM_SIZE_MAX_EDGE}
+                                    step={CUSTOM_SIZE_EDGE_MULTIPLE} value={customWidth} disabled={disabled}
+                                    aria-invalid={!sizeValidation.valid} aria-describedby={id('size-guidance')}
+                                    onChange={(event) => setCustomWidth(parseInt(event.target.value, 10) || 0)} className='studio-input h-9' />
                             </div>
-                            <span className='pt-5 text-white/60'>×</span>
-                            <div className='flex-1 space-y-1'>
-                                <Label htmlFor={id('custom-height')} className='text-xs text-white/70'>
-                                    Height (px)
-                                </Label>
-                                <Input
-                                    id={id('custom-height')}
-                                    type='number'
-                                    min={CUSTOM_SIZE_EDGE_MULTIPLE}
-                                    max={CUSTOM_SIZE_MAX_EDGE}
-                                    step={CUSTOM_SIZE_EDGE_MULTIPLE}
-                                    value={customHeight}
-                                    onChange={(e) => setCustomHeight(parseInt(e.target.value, 10) || 0)}
-                                    disabled={disabled}
-                                    className='rounded-md border border-white/20 bg-black text-white focus:border-white/50 focus:ring-white/50'
-                                />
+                            <div className='flex flex-col gap-1.5'>
+                                <Label htmlFor={id('custom-height')} className='text-xs text-muted-foreground'>高度（像素）</Label>
+                                <Input id={id('custom-height')} type='number' min={CUSTOM_SIZE_EDGE_MULTIPLE} max={CUSTOM_SIZE_MAX_EDGE}
+                                    step={CUSTOM_SIZE_EDGE_MULTIPLE} value={customHeight} disabled={disabled}
+                                    aria-invalid={!sizeValidation.valid} aria-describedby={id('size-guidance')}
+                                    onChange={(event) => setCustomHeight(parseInt(event.target.value, 10) || 0)} className='studio-input h-9' />
                             </div>
                         </div>
-                        <p className='text-xs text-white/50'>
-                            {(customWidth * customHeight).toLocaleString()} pixels (
-                            {(((customWidth * customHeight) / CUSTOM_SIZE_MAX_PIXELS) * 100).toFixed(1)}% of max) ·{' '}
-                            {customWidth > 0 && customHeight > 0
-                                ? `${(Math.max(customWidth, customHeight) / Math.min(customWidth, customHeight)).toFixed(2)}:1 ratio`
-                                : '—'}
-                        </p>
-                        {!sizeValidation.valid && <p className='text-xs text-red-400'>{sizeValidation.reason}</p>}
-                        <p className='text-xs text-white/40'>
-                            Constraints: multiples of {CUSTOM_SIZE_EDGE_MULTIPLE}, max edge {CUSTOM_SIZE_MAX_EDGE}px,
-                            aspect ratio ≤ {CUSTOM_SIZE_MAX_ASPECT}:1, {CUSTOM_SIZE_MIN_PIXELS.toLocaleString()} to{' '}
-                            {CUSTOM_SIZE_MAX_PIXELS.toLocaleString()} total pixels.
+                        <p id={id('size-guidance')} role={!sizeValidation.valid ? 'alert' : undefined}
+                            className={!sizeValidation.valid ? 'text-[11px] leading-5 text-danger-text' : 'text-[11px] leading-5 text-muted-foreground'}>
+                            {!sizeValidation.valid ? sizeValidation.reason : `宽高为 ${CUSTOM_SIZE_EDGE_MULTIPLE} 的倍数，最长边不超过 ${CUSTOM_SIZE_MAX_EDGE} 像素。`}
                         </p>
                     </div>
                 )}
             </div>
 
-            <div className='space-y-3'>
-                <Label className='block text-white'>Quality</Label>
-                <RadioGroup
-                    value={quality}
-                    onValueChange={(value) => setQuality(value as ImageQuality)}
-                    disabled={disabled}
-                    className='flex flex-wrap gap-x-5 gap-y-3'>
-                    <RadioItemWithIcon value='auto' id={id('quality-auto')} label='Auto' Icon={Sparkles} />
-                    <RadioItemWithIcon value='low' id={id('quality-low')} label='Low' Icon={Tally1} />
-                    <RadioItemWithIcon value='medium' id={id('quality-medium')} label='Medium' Icon={Tally2} />
-                    <RadioItemWithIcon value='high' id={id('quality-high')} label='High' Icon={Tally3} />
-                    {showExtendedQuality && (
-                        <>
-                            <RadioItemWithIcon value='xhigh' id={id('quality-xhigh')} label='XHigh' Icon={Tally4} />
-                            <RadioItemWithIcon value='max' id={id('quality-max')} label='Max' Icon={Tally5} />
-                        </>
+            <div className='flex flex-col gap-2'>
+                <span className='text-[13px] font-medium text-foreground'>画质</span>
+                <OptionSegments label='画质' value={quality} onChange={(value) => setQuality(value as ImageQuality)}
+                    options={showExtendedQuality ? QUALITY_OPTIONS : QUALITY_OPTIONS.slice(0, 4)} disabled={disabled} />
+            </div>
+
+            <details className='group'>
+                <summary className='flex cursor-pointer list-none items-center gap-2 py-1 text-[13px] text-muted-foreground transition-colors hover:text-foreground [&::-webkit-details-marker]:hidden'>
+                    <ChevronDown className='size-3.5 transition-transform group-open:rotate-180' />
+                    更多参数
+                </summary>
+                <div className='mt-3 flex flex-col gap-4 border-t border-border pt-4 pb-1'>
+                    {advancedContent}
+                    <div className='flex flex-col gap-2'>
+                        <span className='text-[13px]'>背景</span>
+                        <OptionSegments label='背景' value={background} onChange={(value) => setBackground(value as ImageBackground)}
+                            options={[{ value: 'auto', label: '自动' }, { value: 'opaque', label: '不透明' }, { value: 'transparent', label: '透明' }]} disabled={disabled} />
+                    </div>
+                    <div className='flex flex-col gap-2'>
+                        <span className='text-[13px]'>输出格式</span>
+                        <OptionSegments label='输出格式' value={outputFormat} onChange={(value) => setOutputFormat(value as ImageOutputFormat)}
+                            options={[{ value: 'png', label: 'PNG' }, { value: 'jpeg', label: 'JPEG' }, { value: 'webp', label: 'WebP' }]} disabled={disabled} />
+                    </div>
+                    {showCompression && (
+                        <div className='flex flex-col gap-3'>
+                            <div className='flex items-center justify-between text-[13px]'>
+                                <Label htmlFor={id('compression-slider')}>压缩参数</Label>
+                                <span className='tabular-nums text-primary'>{compression[0]}%</span>
+                            </div>
+                            <Slider id={id('compression-slider')} aria-label='压缩参数' min={0} max={100} step={1}
+                                value={compression} onValueChange={setCompression} disabled={disabled} />
+                        </div>
                     )}
-                </RadioGroup>
-            </div>
-
-            <div className='space-y-3'>
-                <Label className='block text-white'>Background</Label>
-                <RadioGroup
-                    value={background}
-                    onValueChange={(value) => setBackground(value as ImageBackground)}
-                    disabled={disabled}
-                    className='flex flex-wrap gap-x-5 gap-y-3'>
-                    <RadioItemWithIcon value='auto' id={id('bg-auto')} label='Auto' Icon={Sparkles} />
-                    <RadioItemWithIcon value='opaque' id={id('bg-opaque')} label='Opaque' Icon={BrickWall} />
-                    <RadioItemWithIcon
-                        value='transparent'
-                        id={id('bg-transparent')}
-                        label='Transparent'
-                        Icon={Eraser}
-                    />
-                </RadioGroup>
-            </div>
-
-            <div className='space-y-3'>
-                <Label className='block text-white'>Output Format</Label>
-                <RadioGroup
-                    value={outputFormat}
-                    onValueChange={(value) => setOutputFormat(value as ImageOutputFormat)}
-                    disabled={disabled}
-                    className='flex flex-wrap gap-x-5 gap-y-3'>
-                    <RadioItemWithIcon value='png' id={id('format-png')} label='PNG' Icon={FileImage} />
-                    <RadioItemWithIcon value='jpeg' id={id('format-jpeg')} label='JPEG' Icon={FileImage} />
-                    <RadioItemWithIcon value='webp' id={id('format-webp')} label='WebP' Icon={FileImage} />
-                </RadioGroup>
-            </div>
-
-            {showCompression && (
-                <div className='space-y-2 pt-2 transition-opacity duration-300'>
-                    <Label htmlFor={id('compression-slider')} className='text-white'>
-                        Compression: {compression[0]}%
-                    </Label>
-                    <Slider
-                        id={id('compression-slider')}
-                        min={0}
-                        max={100}
-                        step={1}
-                        value={compression}
-                        onValueChange={setCompression}
-                        disabled={disabled}
-                        className='mt-3 [&>button]:border-black [&>button]:bg-white [&>button]:ring-offset-black [&>span:first-child]:h-1 [&>span:first-child>span]:bg-white'
-                    />
+                    <div className='flex flex-col gap-2'>
+                        <span className='text-[13px]'>内容审核</span>
+                        <OptionSegments label='内容审核' value={moderation} onChange={(value) => setModeration(value as ImageModeration)}
+                            options={[{ value: 'auto', label: '自动' }, { value: 'low', label: '低' }]} disabled={disabled} />
+                    </div>
                 </div>
-            )}
-
-            <div className='space-y-3'>
-                <Label className='block text-white'>Moderation Level</Label>
-                <RadioGroup
-                    value={moderation}
-                    onValueChange={(value) => setModeration(value as ImageModeration)}
-                    disabled={disabled}
-                    className='flex flex-wrap gap-x-5 gap-y-3'>
-                    <RadioItemWithIcon value='auto' id={id('mod-auto')} label='Auto' Icon={ShieldCheck} />
-                    <RadioItemWithIcon value='low' id={id('mod-low')} label='Low' Icon={ShieldAlert} />
-                </RadioGroup>
-            </div>
+            </details>
         </>
     );
 }

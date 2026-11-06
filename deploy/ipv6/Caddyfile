@@ -1,0 +1,38 @@
+{
+	admin off
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 2m
+			idle 60s
+		}
+	}
+}
+
+http://[{$OPENAPI_IPV6}] {
+	bind [{$OPENAPI_IPV6}]
+	redir https://[{$OPENAPI_IPV6}]{uri} 308
+}
+
+https://[{$OPENAPI_IPV6}] {
+	bind [{$OPENAPI_IPV6}]
+	tls {
+		issuer acme https://acme-v02.api.letsencrypt.org/directory {
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+	basic_auth {
+		workbench {$OPENAPI_PASSWORD_HASH}
+	}
+	header X-Frame-Options DENY
+	request_body {
+		max_size 32MiB
+	}
+	reverse_proxy 127.0.0.1:3100 {
+		header_up -Authorization
+		header_up -Proxy-Authorization
+	}
+}

@@ -5,6 +5,8 @@ import { GenerationForm, type GenerationFormData } from '@/components/generation
 import { HistoryPanel } from '@/components/history-panel';
 import { ImageOutput } from '@/components/image-output';
 import { PasswordDialog } from '@/components/password-dialog';
+import { ConnectionGuide } from '@/components/connection-guide';
+import type { ApiConfigStatus } from '@/lib/api-config';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { calculateApiCost, type ApiUsage, type CostDetails } from '@/lib/cost-utils';
 import { db, type ImageRecord } from '@/lib/db';
@@ -89,7 +91,11 @@ export default function HomePage() {
     const blobUrlCacheRef = React.useRef<Map<string, string>>(new Map());
     const [isPasswordDialogOpen, setIsPasswordDialogOpen] = React.useState(false);
     const [passwordDialogContext, setPasswordDialogContext] = React.useState<'initial' | 'retry'>('initial');
-    const [lastApiCallArgs, setLastApiCallArgs] = React.useState<[GenerationFormData | EditingFormData] | null>(null);
+    const [apiConfigured, setApiConfigured] = React.useState<boolean | null>(null);
+    const [apiConfigSource, setApiConfigSource] = React.useState<ApiConfigStatus['source']>('none');
+    const [configCheckFailed, setConfigCheckFailed] = React.useState(false);
+    const [configError, setConfigError] = React.useState<string | null>(null);
+    const configRequestVersionRef = React.useRef(0);
     const [skipDeleteConfirmation, setSkipDeleteConfirmation] = React.useState<boolean>(false);
     const [itemToDeleteConfirm, setItemToDeleteConfirm] = React.useState<HistoryMetadata | null>(null);
     const [dialogCheckboxStateSkipConfirm, setDialogCheckboxStateSkipConfirm] = React.useState<boolean>(false);
@@ -98,6 +104,7 @@ export default function HomePage() {
 
     const [editImageFiles, setEditImageFiles] = React.useState<File[]>([]);
     const [editSourceImagePreviewUrls, setEditSourceImagePreviewUrls] = React.useState<string[]>([]);
+    const editPreviewUrlsRef = React.useRef<string[]>([]);
     const [editPrompt, setEditPrompt] = React.useState('');
     const [editN, setEditN] = React.useState([1]);
     const [editSize, setEditSize] = React.useState<EditingFormData['size']>('auto');
@@ -138,6 +145,29 @@ export default function HomePage() {
     // Streaming preview images (base64 data URLs for partial images during streaming)
     const [streamingPreviewImages, setStreamingPreviewImages] = React.useState<Map<number, string>>(new Map());
 
+    const refreshApiConfig = React.useCallback(() => {
+        const version = ++configRequestVersionRef.current;
+        return fetch('/api/config', { cache: 'no-store' })
+            .then(async (response) => {
+                const data: ApiConfigStatus & { error?: string } = await response.json();
+                if (version !== configRequestVersionRef.current) return;
+                if (!response.ok) throw new Error(data.error || '配置状态读取失败，请稍后重试。');
+                setApiConfigured(data.configured);
+                setApiConfigSource(data.source);
+                setConfigCheckFailed(false);
+                setConfigError(null);
+            })
+            .catch((cause: unknown) => {
+                if (version !== configRequestVersionRef.current) return;
+                setConfigCheckFailed(true);
+                setConfigError(cause instanceof Error ? cause.message : '配置状态读取失败，请稍后重试。');
+            });
+    }, []);
+
+    React.useEffect(() => {
+        void refreshApiConfig();
+    }, [refreshApiConfig]);
+
     const getImageSrc = React.useCallback(
         (filename: string): string | undefined => {
             const cached = blobUrlCacheRef.current.get(filename);
@@ -164,9 +194,10 @@ export default function HomePage() {
     }, []);
 
     React.useEffect(() => {
-        return () => {
-            editSourceImagePreviewUrls.forEach((url) => URL.revokeObjectURL(url));
-        };
+        for (const previousUrl of editPreviewUrlsRef.current) {
+            if (!editSourceImagePreviewUrls.includes(previousUrl)) URL.revokeObjectURL(previousUrl);
+        }
+        editPreviewUrlsRef.current = editSourceImagePreviewUrls;
     }, [editSourceImagePreviewUrls]);
 
     React.useEffect(() => {
@@ -242,9 +273,9 @@ export default function HomePage() {
 
     React.useEffect(() => {
         return () => {
-            editSourceImagePreviewUrls.forEach((url) => URL.revokeObjectURL(url));
+            editPreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
         };
-    }, [editSourceImagePreviewUrls]);
+    }, []);
 
     React.useEffect(() => {
         let cancelled = false;
@@ -276,7 +307,7 @@ export default function HomePage() {
             }
 
             if (editImageFiles.length >= MAX_EDIT_IMAGES) {
-                alert(`Cannot paste: Maximum of ${MAX_EDIT_IMAGES} images reached.`);
+                alert(`最多可添加 ${MAX_EDIT_IMAGES} 张参考图，无法继续粘贴。`);
                 return;
             }
 
@@ -316,7 +347,7 @@ export default function HomePage() {
 
     const handleSavePassword = async (password: string) => {
         if (!password.trim()) {
-            setError('Password cannot be empty.');
+            setError('访问密码不能为空。');
             return;
         }
         try {
@@ -325,12 +356,10 @@ export default function HomePage() {
             setClientPasswordHash(hash);
             setError(null);
             setIsPasswordDialogOpen(false);
-            if (passwordDialogContext === 'retry' && lastApiCallArgs) {
-                await handleApiCall(...lastApiCallArgs);
-            }
+            // Saving credentials never submits a billable image request automatically.
         } catch (e) {
             console.error('Error hashing password:', e);
-            setError('Failed to save password due to a hashing error.');
+            setError('密码处理失败，请刷新页面后重试。');
         }
     };
 
@@ -395,7 +424,7 @@ export default function HomePage() {
                     return { filename: img.filename, path: blobUrl };
                 } catch (dbError) {
                     console.error(`Error saving blob ${img.filename} to IndexedDB:`, dbError);
-                    setError(`Failed to save image ${img.filename} to local database.`);
+                    setError(`图片 ${img.filename} 未能保存到浏览器，请及时下载原图。`);
                     return null;
                 }
             });
@@ -417,8 +446,11 @@ export default function HomePage() {
     };
 
     const handleApiCall = async (formData: GenerationFormData | EditingFormData) => {
+        if (isLoading) return;
         const startTime = Date.now();
         let durationMs = 0;
+        let completedStreamImages: ApiImageResponseItem[] = [];
+        let streamResultRecorded = false;
 
         setIsLoading(true);
         setGenerationStartTime(startTime);
@@ -431,10 +463,11 @@ export default function HomePage() {
         if (isPasswordRequiredByBackend && clientPasswordHash) {
             apiFormData.append('passwordHash', clientPasswordHash);
         } else if (isPasswordRequiredByBackend && !clientPasswordHash) {
-            setError('Password is required. Please configure the password by clicking the lock icon.');
+            setError('请先点击锁形按钮配置访问密码，再手动提交。');
             setPasswordDialogContext('initial');
             setIsPasswordDialogOpen(true);
             setIsLoading(false);
+            setGenerationStartTime(null);
             return;
         }
         apiFormData.append('mode', mode);
@@ -504,12 +537,13 @@ export default function HomePage() {
             const contentType = response.headers.get('content-type');
             if (contentType?.includes('text/event-stream')) {
                 if (!response.body) {
-                    throw new Error('Response body is null');
+                    throw new Error('服务器未返回图片数据流。');
                 }
 
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder();
                 let buffer = '';
+                let receivedFinalImages = false;
 
                 while (true) {
                     const { done, value } = await reader.read();
@@ -539,39 +573,52 @@ export default function HomePage() {
                                         newMap.set(imageIndex, dataUrl);
                                         return newMap;
                                     });
+                                } else if (event.type === 'completed' && event.filename) {
+                                    completedStreamImages.push({
+                                        filename: event.filename,
+                                        path: event.path,
+                                        b64_json: event.b64_json,
+                                        output_format: event.output_format || (mode === 'generate' ? genOutputFormat : editOutputFormat)
+                                    });
                                 } else if (event.type === 'error') {
-                                    throw new Error(event.error || 'Streaming error occurred');
+                                    throw new Error(event.error || '图片生成过程发生错误，请检查用量后再手动重试。');
                                 } else if (event.type === 'done') {
                                     // Finalize with all completed images
                                     durationMs = Date.now() - startTime;
 
                                     if (event.images && event.images.length > 0) {
+                                        completedStreamImages = event.images;
                                         await processApiImages(event.images, event.usage, durationMs);
+                                        streamResultRecorded = true;
+                                        receivedFinalImages = true;
                                     }
                                 }
                             } catch (parseError) {
-                                console.error('Error parsing SSE event:', parseError);
+                                await reader.cancel();
+                                throw parseError;
                             }
                         }
                     }
                 }
 
-                return; // Exit early for streaming
+                if (!receivedFinalImages) {
+                    throw new Error('连接已结束，但未收到完整图片。请先检查历史记录和官方用量，再决定是否重试。');
+                }
+                return;
             }
 
             // Non-streaming response handling (original code)
             const result = await response.json();
 
             if (!response.ok) {
-                if (response.status === 401 && isPasswordRequiredByBackend) {
-                    setError('Unauthorized: Invalid or missing password. Please try again.');
+                if (response.status === 401 && result.code === 'invalid_password' && isPasswordRequiredByBackend) {
+                    setError('访问密码不正确或尚未填写，请重新配置后手动提交。');
                     setPasswordDialogContext('retry');
-                    setLastApiCallArgs([formData]);
                     setIsPasswordDialogOpen(true);
 
                     return;
                 }
-                throw new Error(result.error || `API request failed with status ${response.status}`);
+                throw new Error(result.error || `请求失败（HTTP ${response.status}），请稍后手动重试。`);
             }
 
             if (result.images && result.images.length > 0) {
@@ -579,14 +626,22 @@ export default function HomePage() {
                 await processApiImages(result.images, result.usage, durationMs);
             } else {
                 setLatestImageBatch(null);
-                throw new Error('API response did not contain valid image data or filenames.');
+                throw new Error('接口未返回有效图片，请检查官方用量后再决定是否重试。');
             }
         } catch (err: unknown) {
             durationMs = Date.now() - startTime;
-            console.error(`API Call Error after ${durationMs}ms:`, err);
-            const errorMessage = err instanceof Error ? err.message : 'An unexpected error occurred.';
-            setError(errorMessage);
-            setLatestImageBatch(null);
+            const errorMessage = err instanceof TypeError
+                ? '无法连接工作台，请确认服务正在运行。'
+                : err instanceof Error ? err.message : '请求发生异常，请稍后手动重试。';
+            if (completedStreamImages.length > 0) {
+                if (!streamResultRecorded) {
+                    await processApiImages(completedStreamImages, undefined, durationMs);
+                }
+                setError(`已保留完成的 ${completedStreamImages.length} 张图片，可先下载。${errorMessage}`);
+            } else {
+                setError(errorMessage);
+                setLatestImageBatch(null);
+            }
             setStreamingPreviewImages(new Map());
         } finally {
             if (durationMs === 0) durationMs = Date.now() - startTime;
@@ -613,7 +668,7 @@ export default function HomePage() {
                     console.warn(
                         `Could not get image source for history item: ${imgInfo.filename} (mode: ${originalStorageMode})`
                     );
-                    setError(`Image ${imgInfo.filename} could not be loaded.`);
+                    setError(`无法读取图片 ${imgInfo.filename}。`);
                     return null;
                 }
             });
@@ -623,7 +678,7 @@ export default function HomePage() {
 
                 if (validImages.length !== item.images.length) {
                     setError(
-                        'Some images from this history entry could not be loaded (they might have been cleared or are missing).'
+                        '部分历史图片无法读取，可能已被删除或浏览器存储已被清理。'
                     );
                 } else {
                     setError(null);
@@ -639,8 +694,8 @@ export default function HomePage() {
     const handleClearHistory = React.useCallback(async () => {
         const confirmationMessage =
             effectiveStorageModeClient === 'indexeddb'
-                ? 'Are you sure you want to clear the entire image history? In IndexedDB mode, this will also permanently delete all stored images. This cannot be undone.'
-                : 'Are you sure you want to clear the entire image history? This cannot be undone.';
+                ? '确认清空所有历史记录？浏览器中的图片也会被永久删除，无法撤销。'
+                : '确认清空当前浏览器的历史索引？此操作无法撤销，工作台已保存的原图会保留。';
 
         if (window.confirm(confirmationMessage)) {
             setHistory([]);
@@ -658,7 +713,7 @@ export default function HomePage() {
                 }
             } catch (e) {
                 console.error('Failed during history clearing:', e);
-                setError(`Failed to clear history: ${e instanceof Error ? e.message : String(e)}`);
+                setError('清空历史记录失败，请检查浏览器存储是否可用。');
             }
         }
     }, []);
@@ -675,7 +730,7 @@ export default function HomePage() {
         }
 
         if (mode === 'edit' && editImageFiles.length >= MAX_EDIT_IMAGES) {
-            setError(`Cannot add more than ${MAX_EDIT_IMAGES} images to the edit form.`);
+            setError(`最多可添加 ${MAX_EDIT_IMAGES} 张参考图。`);
             setIsSendingToEdit(false);
             return;
         }
@@ -690,19 +745,19 @@ export default function HomePage() {
                     blob = record.blob;
                     mimeType = blob.type || mimeType;
                 } else {
-                    throw new Error(`Image ${filename} not found in local database.`);
+                    throw new Error(`浏览器中找不到图片 ${filename}。`);
                 }
             } else {
                 const response = await fetch(`/api/image/${filename}`);
                 if (!response.ok) {
-                    throw new Error(`Failed to fetch image: ${response.statusText}`);
+                    throw new Error(`读取原图失败（HTTP ${response.status}），图片可能已被删除。`);
                 }
                 blob = await response.blob();
                 mimeType = response.headers.get('Content-Type') || mimeType;
             }
 
             if (!blob) {
-                throw new Error(`Could not retrieve image data for ${filename}.`);
+                throw new Error(`无法取得图片 ${filename} 的数据。`);
             }
 
             const newFile = new File([blob], filename, { type: mimeType });
@@ -718,7 +773,7 @@ export default function HomePage() {
             }
         } catch (err: unknown) {
             console.error('Error sending image to edit:', err);
-            const errorMessage = err instanceof Error ? err.message : 'Failed to send image to edit form.';
+            const errorMessage = err instanceof Error ? err.message : '无法将图片加入编辑区。';
             setError(errorMessage);
         } finally {
             setIsSendingToEdit(false);
@@ -757,7 +812,7 @@ export default function HomePage() {
 
                     const result = await response.json();
                     if (!response.ok) {
-                        throw new Error(result.error || `API deletion failed with status ${response.status}`);
+                        throw new Error(result.error || `删除失败（HTTP ${response.status}）。`);
                     }
                 }
 
@@ -767,7 +822,7 @@ export default function HomePage() {
                 );
             } catch (e: unknown) {
                 console.error('Error during item deletion:', e);
-                setError(e instanceof Error ? e.message : 'An unexpected error occurred during deletion.');
+                setError(e instanceof Error ? e.message : '删除图片时发生异常。');
             } finally {
                 setItemToDeleteConfirm(null);
             }
@@ -799,21 +854,39 @@ export default function HomePage() {
     }, []);
 
     return (
-        <main className='flex min-h-screen flex-col items-center bg-black p-4 text-white md:p-8 lg:p-12'>
+        <main className='studio-shell min-h-screen px-4 py-5 text-foreground sm:px-6 lg:px-9 lg:py-7'>
             <PasswordDialog
                 isOpen={isPasswordDialogOpen}
                 onOpenChange={setIsPasswordDialogOpen}
                 onSave={handleSavePassword}
-                title={passwordDialogContext === 'retry' ? 'Password Required' : 'Configure Password'}
+                title={passwordDialogContext === 'retry' ? '请填写访问密码' : '配置访问密码'}
                 description={
                     passwordDialogContext === 'retry'
-                        ? 'The server requires a password, or the previous one was incorrect. Please enter it to continue.'
-                        : 'Set a password to use for API requests.'
+                        ? '访问密码缺失或不正确。保存后，请手动重新提交。'
+                        : '填写工作台服务配置的操作密码。'
                 }
             />
-            <div className='w-full max-w-screen-2xl space-y-6'>
-                <div className='grid grid-cols-1 gap-6 lg:grid-cols-2'>
-                    <div className='relative flex h-[70vh] min-h-[600px] flex-col lg:col-span-1'>
+            <div className='mx-auto flex w-full max-w-[1600px] flex-col gap-5'>
+                <ConnectionGuide
+                    configured={apiConfigured}
+                    source={apiConfigSource}
+                    checkFailed={configCheckFailed}
+                    configError={configError}
+                    onRefresh={refreshApiConfig}
+                    onConfigChange={(config) => {
+                        configRequestVersionRef.current += 1;
+                        setApiConfigured(config.configured);
+                        setApiConfigSource(config.source);
+                        setConfigCheckFailed(false);
+                        setConfigError(null);
+                        setError(null);
+                    }}
+                    isTaskRunning={isLoading}
+                    passwordRequired={!!isPasswordRequiredByBackend}
+                    clientPasswordHash={clientPasswordHash}
+                />
+                <div className='studio-workspace grid min-w-0 grid-cols-1 items-stretch gap-5 lg:grid-cols-[400px_minmax(0,1fr)] xl:grid-cols-[440px_minmax(0,1fr)]'>
+                    <div className='studio-composer relative flex min-w-0 flex-col lg:h-[680px]'>
                         <div className={mode === 'generate' ? 'block h-full w-full' : 'hidden'}>
                             <GenerationForm
                                 onSubmit={handleApiCall}
@@ -908,10 +981,10 @@ export default function HomePage() {
                             />
                         </div>
                     </div>
-                    <div className='flex h-[70vh] min-h-[600px] flex-col lg:col-span-1'>
+                    <div className='flex min-h-[420px] min-w-0 flex-col lg:h-[680px]'>
                         {error && (
-                            <Alert variant='destructive' className='mb-4 border-red-500/50 bg-red-900/20 text-red-300'>
-                                <AlertTitle className='text-red-200'>Error</AlertTitle>
+                            <Alert variant='destructive' className='mb-3 shrink-0 rounded-xl border-destructive/25 bg-destructive/5' role='alert'>
+                                <AlertTitle>操作未完成</AlertTitle>
                                 <AlertDescription>{error}</AlertDescription>
                             </Alert>
                         )}
@@ -919,7 +992,7 @@ export default function HomePage() {
                             imageBatch={latestImageBatch}
                             viewMode={imageOutputView}
                             onViewChange={setImageOutputView}
-                            altText='Generated image output'
+                            altText='生成的图片'
                             isLoading={isLoading || isSendingToEdit}
                             loadingStartTime={generationStartTime}
                             onSendToEdit={handleSendToEdit}
@@ -930,7 +1003,7 @@ export default function HomePage() {
                     </div>
                 </div>
 
-                <div className='min-h-[450px]'>
+                <div className='min-w-0'>
                     <HistoryPanel
                         history={history}
                         onSelectImage={handleHistorySelect}
