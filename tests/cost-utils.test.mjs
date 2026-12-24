@@ -1,6 +1,6 @@
+import { calculateApiCost, getModelRates } from '../src/lib/cost-utils.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { calculateApiCost, getModelRates } from '../src/lib/cost-utils.ts';
 
 const usage = {
     input_tokens_details: { text_tokens: 1000, image_tokens: 2000 },
@@ -23,15 +23,24 @@ test('each selectable model uses Standard Images API rates, not Batch rates', ()
 });
 
 test('text-only generation accepts an explicitly reported zero image input', () => {
-    const cost = calculateApiCost({ input_tokens_details: { text_tokens: 100, image_tokens: 0 }, output_tokens: 1000 }, 'gpt-image-2');
+    const cost = calculateApiCost(
+        { input_tokens_details: { text_tokens: 100, image_tokens: 0 }, output_tokens: 1000 },
+        'gpt-image-2'
+    );
     assert.ok(Math.abs(cost.estimated_cost_usd - 0.0305) < 1e-12);
 });
 
 test('missing usage or missing token categories is unavailable rather than free', () => {
-    for (const incomplete of [undefined, null, {}, { output_tokens: 0 }, { input_tokens_details: {}, output_tokens: 0 },
+    for (const incomplete of [
+        undefined,
+        null,
+        {},
+        { output_tokens: 0 },
+        { input_tokens_details: {}, output_tokens: 0 },
         { input_tokens_details: { text_tokens: 100 }, output_tokens: 1000 },
         { input_tokens_details: { image_tokens: 0 }, output_tokens: 1000 },
-        { input_tokens_details: { text_tokens: 100, image_tokens: 0 } }]) {
+        { input_tokens_details: { text_tokens: 100, image_tokens: 0 } }
+    ]) {
         assert.equal(calculateApiCost(incomplete, 'gpt-image-2.5-flare'), null);
     }
 });
@@ -39,8 +48,20 @@ test('missing usage or missing token categories is unavailable rather than free'
 test('rejects malformed, negative, fractional, or non-finite token counts', () => {
     for (const invalid of [-1, 0.5, NaN, Infinity, '100', null, Number.MAX_SAFE_INTEGER + 1]) {
         assert.equal(calculateApiCost({ ...usage, output_tokens: invalid }, 'gpt-image-2'), null);
-        assert.equal(calculateApiCost({ ...usage, input_tokens_details: { ...usage.input_tokens_details, text_tokens: invalid } }, 'gpt-image-2'), null);
-        assert.equal(calculateApiCost({ ...usage, input_tokens_details: { ...usage.input_tokens_details, image_tokens: invalid } }, 'gpt-image-2'), null);
+        assert.equal(
+            calculateApiCost(
+                { ...usage, input_tokens_details: { ...usage.input_tokens_details, text_tokens: invalid } },
+                'gpt-image-2'
+            ),
+            null
+        );
+        assert.equal(
+            calculateApiCost(
+                { ...usage, input_tokens_details: { ...usage.input_tokens_details, image_tokens: invalid } },
+                'gpt-image-2'
+            ),
+            null
+        );
     }
 });
 
@@ -52,7 +73,10 @@ test('unknown models never inherit another model price or object prototype', () 
 });
 
 test('keeps tiny positive charges so accumulated history is not rounded down to free', () => {
-    const cost = calculateApiCost({ input_tokens_details: { text_tokens: 1, image_tokens: 0 }, output_tokens: 0 }, 'gpt-image-2');
+    const cost = calculateApiCost(
+        { input_tokens_details: { text_tokens: 1, image_tokens: 0 }, output_tokens: 0 },
+        'gpt-image-2'
+    );
     assert.equal(cost.estimated_cost_usd, 0.000005);
 });
 

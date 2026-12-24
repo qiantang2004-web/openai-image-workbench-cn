@@ -1,10 +1,8 @@
 import { mapImageError } from '@/lib/server/image-errors';
-import { assertAppPassword, assertWorkbenchOrigin, readLimitedJson } from '@/lib/server/request-security';
-import fs from 'fs/promises';
+import { isSavedImageFilename } from '@/lib/server/image-storage';
+import { deleteImageWithThumbnail } from '@/lib/server/image-thumbnails';
+import { assertWorkbenchMutation, readLimitedJson } from '@/lib/server/request-security';
 import { NextRequest, NextResponse } from 'next/server';
-import path from 'path';
-
-const outputDir = path.resolve(process.cwd(), 'generated-images');
 
 type FileDeletionResult = {
     filename: string;
@@ -15,9 +13,8 @@ type FileDeletionResult = {
 export async function POST(request: NextRequest) {
     let requestBody: Record<string, unknown>;
     try {
-        assertWorkbenchOrigin(request);
+        assertWorkbenchMutation(request);
         requestBody = await readLimitedJson(request, 16384);
-        assertAppPassword(requestBody.passwordHash);
     } catch (error) {
         const mapped = mapImageError(error);
         return NextResponse.json(
@@ -28,8 +25,15 @@ export async function POST(request: NextRequest) {
 
     const { filenames } = requestBody;
 
-    if (!Array.isArray(filenames) || filenames.some((fn) => typeof fn !== 'string')) {
-        return NextResponse.json({ error: 'Invalid filenames: Must be an array of strings.' }, { status: 400 });
+    if (
+        Object.keys(requestBody).some((key) => key !== 'filenames') ||
+        !Array.isArray(filenames) ||
+        filenames.some((fn) => typeof fn !== 'string')
+    ) {
+        return NextResponse.json(
+            { error: '删除请求必须包含文件名列表。' },
+            { status: 400, headers: { 'Cache-Control': 'no-store' } }
+        );
     }
 
     if (filenames.length === 0) {
@@ -39,24 +43,19 @@ export async function POST(request: NextRequest) {
     const deletionResults: FileDeletionResult[] = [];
 
     for (const filename of filenames) {
-        if (!filename || filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
-            console.warn(`Invalid filename for deletion: ${filename}`);
-            deletionResults.push({ filename, success: false, error: 'Invalid filename format.' });
+        if (!isSavedImageFilename(filename)) {
+            deletionResults.push({ filename, success: false, error: '图片文件名格式无效。' });
             continue;
         }
 
-        const filepath = path.join(outputDir, filename);
-
         try {
-            await fs.unlink(filepath);
-            console.log(`Successfully deleted image: ${filepath}`);
+            await deleteImageWithThumbnail(filename);
             deletionResults.push({ filename, success: true });
         } catch (error: unknown) {
-            console.error(`Error deleting image ${filepath}:`, error);
             if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
-                deletionResults.push({ filename, success: false, error: 'File not found.' });
+                deletionResults.push({ filename, success: true });
             } else {
-                deletionResults.push({ filename, success: false, error: 'Failed to delete file.' });
+                deletionResults.push({ filename, success: false, error: '原图或缩略图删除失败，请检查图库目录权限。' });
             }
         }
     }
@@ -65,9 +64,9 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(
         {
-            message: allSucceeded ? 'All files deleted successfully.' : 'Some files could not be deleted.',
+            message: allSucceeded ? '图片已删除。' : '部分图片未能删除，请保留对应记录后重试。',
             results: deletionResults
         },
-        { status: allSucceeded ? 200 : 207 } // 207 Multi-Status if some failed
+        { status: allSucceeded ? 200 : 207, headers: { 'Cache-Control': 'no-store' } }
     );
 }

@@ -46,3 +46,8 @@ next-env.d.ts
 
 # generated images
 generated-images/
+
+# release archives and browser test artifacts
+/dist/
+/playwright-report/
+/test-results/

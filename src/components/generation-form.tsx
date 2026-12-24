@@ -1,10 +1,21 @@
 'use client';
 
-import { ComposerFooter, ComposerModel, ComposerPrompt, ComposerRequestOptions } from '@/components/composer-controls';
+import {
+    ComposerFooter,
+    ComposerModel,
+    ComposerPrompt,
+    ComposerRequestOptions,
+    type ComposerStatusProps
+} from '@/components/composer-controls';
 import { ImageOptions } from '@/components/image-options';
-import { ModeToggle } from '@/components/mode-toggle';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { type GptImageModel, type ImageBackground, type ImageModeration, type ImageOutputFormat, type ImageQuality } from '@/lib/models';
+import { CardContent } from '@/components/ui/card';
+import {
+    type GptImageModel,
+    type ImageBackground,
+    type ImageModeration,
+    type ImageOutputFormat,
+    type ImageQuality
+} from '@/lib/models';
 import { validateCustomSize, type SizePreset } from '@/lib/size-utils';
 import * as React from 'react';
 
@@ -22,11 +33,9 @@ export type GenerationFormData = {
     model: GptImageModel;
 };
 
-type GenerationFormProps = {
+type GenerationFormProps = ComposerStatusProps & {
     onSubmit: (data: GenerationFormData) => void;
     isLoading: boolean;
-    currentMode: 'generate' | 'edit';
-    onModeChange: (mode: 'generate' | 'edit') => void;
     isPasswordRequiredByBackend: boolean | null;
     clientPasswordHash: string | null;
     onOpenPasswordDialog: () => void;
@@ -59,10 +68,14 @@ type GenerationFormProps = {
 };
 
 export function GenerationForm({
+    busyLabel,
+    onCancel,
+    isCancelling,
+    configurationStatus,
+    onOpenSettings,
     onSubmit,
     isLoading,
-    currentMode,
-    onModeChange,
+    draftStatus,
     isPasswordRequiredByBackend,
     clientPasswordHash,
     onOpenPasswordDialog,
@@ -129,48 +142,69 @@ export function GenerationForm({
     };
 
     return (
-        <Card className='studio-panel flex h-full min-h-0 w-full flex-col gap-0 overflow-hidden rounded-2xl py-0'>
-            <CardHeader className='shrink-0 grid-rows-1 gap-0 px-4 pt-4 pb-3'>
-                <CardTitle className='sr-only'>文生图创作</CardTitle>
-                <ModeToggle currentMode={currentMode} onModeChange={onModeChange} />
-            </CardHeader>
-            <form onSubmit={handleSubmit} className='flex min-h-0 flex-1 flex-col'>
-                <CardContent className='flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3 lg:overflow-y-auto'>
-                    <ComposerPrompt id='prompt' mode='generate' value={prompt} onChange={setPrompt} disabled={isLoading} />
-                    <ComposerModel id='model-select' value={model} onChange={setModel} disabled={isLoading} />
-                    <ImageOptions
-                        idPrefix='gen'
-                        model={model}
-                        disabled={isLoading}
-                        size={size}
-                        setSize={setSize}
-                        customWidth={customWidth}
-                        setCustomWidth={setCustomWidth}
-                        customHeight={customHeight}
-                        setCustomHeight={setCustomHeight}
-                        sizeValidation={customSizeValidation}
-                        quality={quality}
-                        setQuality={setQuality}
-                        background={background}
-                        setBackground={setBackground}
-                        outputFormat={outputFormat}
-                        setOutputFormat={setOutputFormat}
-                        compression={compression}
-                        setCompression={setCompression}
-                        moderation={moderation}
-                        setModeration={setModeration}
-                        advancedContent={
-                            <ComposerRequestOptions idPrefix='gen' n={n} setN={setN}
-                                enableStreaming={enableStreaming} setEnableStreaming={setEnableStreaming}
-                                partialImages={partialImages} setPartialImages={setPartialImages}
-                                disabled={isLoading} passwordRequired={isPasswordRequiredByBackend}
-                                hasPassword={!!clientPasswordHash} onOpenPassword={onOpenPasswordDialog} />
-                        }
-                    />
-                </CardContent>
-                <ComposerFooter outputFormat={outputFormat} background={background} count={n[0]}
-                    mode='generate' isLoading={isLoading} disabled={isLoading || !prompt.trim() || customSizeInvalid} />
-            </form>
-        </Card>
+        <form onSubmit={handleSubmit} className='studio-form' aria-label='文生图创作'>
+            <CardContent className='studio-form-scroll'>
+                <ComposerPrompt
+                    draftStatus={draftStatus}
+                    id='prompt'
+                    mode='generate'
+                    value={prompt}
+                    onChange={setPrompt}
+                    disabled={isLoading}
+                />
+                <ComposerModel id='model-select' value={model} onChange={setModel} disabled={isLoading} />
+                <ImageOptions
+                    idPrefix='gen'
+                    n={n}
+                    setN={setN}
+                    model={model}
+                    disabled={isLoading}
+                    size={size}
+                    setSize={setSize}
+                    customWidth={customWidth}
+                    setCustomWidth={setCustomWidth}
+                    customHeight={customHeight}
+                    setCustomHeight={setCustomHeight}
+                    sizeValidation={customSizeValidation}
+                    quality={quality}
+                    setQuality={setQuality}
+                    background={background}
+                    setBackground={setBackground}
+                    outputFormat={outputFormat}
+                    setOutputFormat={setOutputFormat}
+                    compression={compression}
+                    setCompression={setCompression}
+                    moderation={moderation}
+                    setModeration={setModeration}
+                    advancedContent={
+                        <ComposerRequestOptions
+                            idPrefix='gen'
+                            n={n}
+                            enableStreaming={enableStreaming}
+                            setEnableStreaming={setEnableStreaming}
+                            partialImages={partialImages}
+                            setPartialImages={setPartialImages}
+                            disabled={isLoading}
+                            passwordRequired={isPasswordRequiredByBackend}
+                            hasPassword={!!clientPasswordHash}
+                            onOpenPassword={onOpenPasswordDialog}
+                        />
+                    }
+                />
+            </CardContent>
+            <ComposerFooter
+                busyLabel={busyLabel}
+                onCancel={onCancel}
+                isCancelling={isCancelling}
+                configurationStatus={configurationStatus}
+                onOpenSettings={onOpenSettings}
+                outputFormat={outputFormat}
+                background={background}
+                count={n[0]}
+                mode='generate'
+                isLoading={isLoading}
+                disabledReason={!prompt.trim() ? '请填写画面描述' : customSizeInvalid ? '请修正自定义尺寸' : undefined}
+            />
+        </form>
     );
 }

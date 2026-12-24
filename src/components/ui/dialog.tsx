@@ -4,6 +4,7 @@ import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { XIcon } from "lucide-react"
 
+import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 function Dialog({
@@ -49,8 +50,22 @@ function DialogOverlay({
 function DialogContent({
   className,
   children,
+  onOpenAutoFocus,
+  onCloseAutoFocus,
+  closeDisabled = false,
   ...props
-}: React.ComponentProps<typeof DialogPrimitive.Content>) {
+}: React.ComponentProps<typeof DialogPrimitive.Content> & { closeDisabled?: boolean }) {
+  const openerRef = React.useRef<HTMLElement | null>(null)
+
+  function canRestoreFocus(element: HTMLElement | null): element is HTMLElement {
+    return !!element &&
+      element.isConnected &&
+      !element.matches(":disabled, [aria-disabled='true']") &&
+      !element.closest("[inert], [hidden], [aria-hidden='true']") &&
+      element.getClientRects().length > 0 &&
+      getComputedStyle(element).visibility === "visible"
+  }
+
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay />
@@ -61,12 +76,44 @@ function DialogContent({
           className
         )}
         {...props}
+        onOpenAutoFocus={(event) => {
+          const content = event.currentTarget as HTMLElement
+          const active = document.activeElement
+          // StrictMode may run the mount callback again after focus entered this dialog.
+          if (!content.contains(active)) {
+            openerRef.current = active instanceof HTMLElement && active !== document.body ? active : null
+          }
+          onOpenAutoFocus?.(event)
+        }}
+        onCloseAutoFocus={(event) => {
+          onCloseAutoFocus?.(event)
+          if (event.defaultPrevented) return
+          // Radix otherwise restores only its DialogTrigger, which controlled dialogs may not have.
+          event.preventDefault()
+          const content = event.currentTarget as HTMLElement
+          if (content.isConnected && content.dataset.state === "open") return
+
+          const opener = openerRef.current
+          const active = document.activeElement
+          if (
+            active instanceof HTMLElement && active !== document.body &&
+            !content.contains(active) && canRestoreFocus(active)
+          ) return
+
+          // A sibling dialog may be opening before its autofocus callback has run.
+          // An open parent containing the original opener is safe for nested dialogs.
+          const otherDialogs = document.querySelectorAll<HTMLElement>("[data-slot='dialog-content'][data-state='open']")
+          if (Array.from(otherDialogs).some((dialog) => dialog !== content && !dialog.contains(opener))) return
+          if (canRestoreFocus(opener)) opener.focus({ preventScroll: true })
+        }}
       >
         {children}
-        <DialogPrimitive.Close className="ring-offset-background focus:ring-ring data-[state=open]:bg-accent data-[state=open]:text-muted-foreground absolute top-4 right-4 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4">
-          <XIcon />
+        <Button asChild variant="ghost" size="icon" className="absolute top-2 right-2 sm:top-3 sm:right-3" title="关闭（Esc）" data-dialog-close>
+          <DialogPrimitive.Close disabled={closeDisabled}>
+            <XIcon />
             <span className="sr-only">关闭</span>
-        </DialogPrimitive.Close>
+          </DialogPrimitive.Close>
+        </Button>
       </DialogPrimitive.Content>
     </DialogPortal>
   )
@@ -76,7 +123,7 @@ function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="dialog-header"
-      className={cn("flex flex-col gap-2 text-center sm:text-left", className)}
+      className={cn("flex flex-col gap-2 pr-10 text-left", className)}
       {...props}
     />
   )
@@ -128,8 +175,6 @@ export {
   DialogDescription,
   DialogFooter,
   DialogHeader,
-  DialogOverlay,
-  DialogPortal,
   DialogTitle,
   DialogTrigger,
 }

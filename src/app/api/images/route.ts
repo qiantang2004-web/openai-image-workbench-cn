@@ -1,151 +1,119 @@
-import {
-    DEFAULT_GPT_IMAGE_MODEL,
-    IMAGE_OUTPUT_FORMATS,
-    isGptImageModel,
-    type ImageBackground,
-    type ImageModeration,
-    type ImageOutputFormat,
-    type ImageQuality
-} from '@/lib/models';
+import type { ApiImage } from '@/lib/history-types';
+import { isImageBase64 } from '@/lib/image-base64';
+import type { ImageModeration } from '@/lib/models';
 import { ImageRequestError, mapImageError } from '@/lib/server/image-errors';
-import { createManagedImageStream, imageTaskGate } from '@/lib/server/image-task';
+import { parseImageRequest } from '@/lib/server/image-request';
+import { saveGeneratedImage } from '@/lib/server/image-result-storage';
+import { getImageStorageMode } from '@/lib/server/image-storage';
+import { createImageTaskDeadline, createManagedImageStream, imageTaskGate } from '@/lib/server/image-task';
 import { createOpenAIClient } from '@/lib/server/openai-client';
-import { assertAppPassword, assertWorkbenchOrigin } from '@/lib/server/request-security';
-import fs from 'fs/promises';
+import { assertWorkbenchMutation, readLimitedImageForm } from '@/lib/server/request-security';
 import { NextRequest, NextResponse } from 'next/server';
 import type OpenAI from 'openai';
-import path from 'path';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-type SavedImage = { filename: string; b64_json: string; path?: string; output_format: string };
+type SavedImage = ApiImage;
 type ImageStreamEvent = OpenAI.Images.ImageGenStreamEvent | OpenAI.Images.ImageEditStreamEvent;
 type EditParams = OpenAI.Images.ImageEditParamsNonStreaming & { moderation?: ImageModeration };
-const outputDir = path.resolve(process.cwd(), 'generated-images');
-
-function validateOutputFormat(format: unknown): ImageOutputFormat {
-    const normalized = String(format || 'png').toLowerCase();
-    const mapped = normalized === 'jpg' ? 'jpeg' : normalized;
-    return IMAGE_OUTPUT_FORMATS.includes(mapped as ImageOutputFormat) ? (mapped as ImageOutputFormat) : 'png';
-}
-
-function readImageParams(formData: FormData) {
-    const n = parseInt((formData.get('n') as string) || '1', 10);
-    const output_format = validateOutputFormat(formData.get('output_format'));
-    const compression = parseInt(formData.get('output_compression') as string, 10);
-    return {
-        n: Math.max(1, Math.min(n || 1, 10)),
-        size: (formData.get('size') as string) || 'auto',
-        quality: (formData.get('quality') as ImageQuality | null) || 'auto',
-        output_format,
-        background: (formData.get('background') as ImageBackground | null) || 'auto',
-        moderation: (formData.get('moderation') as ImageModeration | null) || 'auto',
-        ...((output_format === 'jpeg' || output_format === 'webp') && compression >= 0 && compression <= 100
-            ? { output_compression: compression }
-            : {})
-    };
-}
 
 export async function POST(request: NextRequest) {
     let release: (() => void) | undefined;
     let streamOwnsLease = false;
-    const abortController = new AbortController();
-    const abort = () => abortController.abort();
+    let task: ReturnType<typeof createImageTaskDeadline> | undefined;
     const finish = () => {
-        request.signal.removeEventListener('abort', abort);
+        task?.dispose();
         release?.();
     };
 
     try {
-        assertWorkbenchOrigin(request);
-        const formData = await request.formData();
-        assertAppPassword(formData.get('passwordHash'));
-
-        const mode = formData.get('mode');
-        const prompt = formData.get('prompt');
-        const model = formData.get('model') || DEFAULT_GPT_IMAGE_MODEL;
-        if ((mode !== 'generate' && mode !== 'edit') || typeof prompt !== 'string' || !prompt.trim()) {
-            throw new ImageRequestError(400, 'invalid_request', '请填写提示词并选择生成或编辑模式。');
-        }
-        if (!isGptImageModel(model)) {
-            throw new ImageRequestError(400, 'invalid_request', '所选模型不受支持，请重新选择模型。');
-        }
-
-        const imageFiles = [...formData.entries()]
-            .filter(([key, value]) => key.startsWith('image_') && value instanceof File)
-            .map(([, value]) => value as File);
-        if (mode === 'edit' && imageFiles.length === 0) {
-            throw new ImageRequestError(400, 'invalid_request', '编辑模式需要至少上传一张图片。');
-        }
-        const mask = formData.get('mask');
-        if (mask !== null && !(mask instanceof File)) {
-            throw new ImageRequestError(400, 'invalid_request', '蒙版必须是图片文件。');
-        }
-
+        assertWorkbenchMutation(request);
+        // Reject concurrent uploads before allocating their multipart bodies.
         release = imageTaskGate.acquire();
         if (!release) {
             throw new ImageRequestError(409, 'busy', '已有生图或编辑任务正在处理，请等待完成后再试。');
         }
+        task = createImageTaskDeadline(request.signal);
+        const formData = await readLimitedImageForm(request, task.signal);
+        const { mode, prompt, model, imageFiles, mask, stream, partialImages, imageParams } = await parseImageRequest(
+            formData,
+            task.signal,
+            task.expiresAt
+        );
         const openai = await createOpenAIClient();
+        task.signal.throwIfAborted();
         if (!openai) {
-            throw new ImageRequestError(503, 'not_configured', '尚未配置 OpenAI API Key，请打开 API 设置保存密钥后再试。');
+            throw new ImageRequestError(
+                503,
+                'not_configured',
+                '尚未配置 OpenAI API Key，请打开 API 设置保存密钥后再试。'
+            );
         }
-        request.signal.addEventListener('abort', abort, { once: true });
-        if (request.signal.aborted) abort();
-        abortController.signal.throwIfAborted();
-
-        const explicitMode = process.env.NEXT_PUBLIC_IMAGE_STORAGE_MODE;
-        const useFilesystem = explicitMode === 'fs' || (explicitMode !== 'indexeddb' && process.env.VERCEL !== '1');
-        if (useFilesystem) await fs.mkdir(outputDir, { recursive: true });
-
-        const imageParams = readImageParams(formData);
-        const timestamp = Date.now();
-        const saveImage = async (base64: string | undefined, index: number): Promise<SavedImage> => {
-            if (!base64) throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
-            const filename = `${timestamp}-${index}.${imageParams.output_format}`;
-            if (useFilesystem) await fs.writeFile(path.join(outputDir, filename), Buffer.from(base64, 'base64'));
-            return {
-                filename,
-                b64_json: base64,
-                output_format: imageParams.output_format,
-                ...(useFilesystem ? { path: `/api/image/${filename}` } : {})
-            };
-        };
+        const storageMode = getImageStorageMode();
+        const saveImage = (base64: string | undefined) =>
+            saveGeneratedImage(base64, imageParams.output_format, storageMode);
         const baseParams: OpenAI.Images.ImageGenerateParamsNonStreaming = { model, prompt, ...imageParams };
         const editParams: EditParams = { model, prompt, ...imageParams, image: imageFiles, ...(mask ? { mask } : {}) };
-        const options = { signal: abortController.signal };
+        const options = { signal: task.signal };
 
-        if (formData.get('stream') === 'true') {
-            const partialImages = Math.max(1, Math.min(parseInt((formData.get('partial_images') as string) || '2', 10) || 2, 3));
-            const source: AsyncIterable<ImageStreamEvent> = mode === 'generate'
-                ? await openai.images.generate({ ...baseParams, stream: true, partial_images: partialImages }, options)
-                : await openai.images.edit({ ...editParams, stream: true, partial_images: partialImages }, options);
+        if (stream) {
+            const source: AsyncIterable<ImageStreamEvent> =
+                mode === 'generate'
+                    ? await openai.images.generate(
+                          { ...baseParams, stream: true, partial_images: partialImages },
+                          options
+                      )
+                    : await openai.images.edit({ ...editParams, stream: true, partial_images: partialImages }, options);
             const images: SavedImage[] = [];
+            let incomplete = false;
             let usage: OpenAI.Images.ImagesResponse['usage'];
             const readable = createManagedImageStream({
                 source,
-                signal: request.signal,
-                abort,
+                signal: task.signal,
+                abort: task.abort,
                 release: finish,
                 async onEvent(event, emit) {
                     if (event.type === 'image_generation.partial_image' || event.type === 'image_edit.partial_image') {
-                        emit({ type: 'partial_image', index: images.length, partial_image_index: event.partial_image_index, b64_json: event.b64_json });
+                        if (!isImageBase64(event.b64_json)) return;
+                        emit({
+                            type: 'partial_image',
+                            index: images.length,
+                            partial_image_index: event.partial_image_index,
+                            b64_json: event.b64_json
+                        });
                     } else {
                         const index = images.length;
-                        const image = await saveImage(event.b64_json, index);
-                        images.push(image);
-                        usage = event.usage;
+                        usage = event.usage ?? usage;
+                        const image = await saveImage(event.b64_json);
+                        if (!image) {
+                            incomplete = true;
+                            return;
+                        }
+                        images.push({
+                            filename: image.filename,
+                            output_format: image.output_format,
+                            storageMode: image.storageMode,
+                            ...(image.path ? { path: image.path } : {}),
+                            ...(image.warning ? { warning: image.warning } : {})
+                        });
                         emit({ type: 'completed', index, ...image });
                     }
                 },
                 onComplete(emit) {
-                    if (!images.length) throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
-                    emit({ type: 'done', images, usage });
+                    if (!images.length)
+                        throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
+                    if (incomplete)
+                        throw new ImageRequestError(
+                            502,
+                            'partial_response',
+                            '部分图片编码异常，未自动重试，请核对用量。'
+                        );
+                    emit({ type: 'done', images, usage, storageMode });
                 },
                 onError(error, emit) {
                     const mapped = mapImageError(error);
-                    emit({ type: 'error', error: mapped.error, code: mapped.code });
+                    emit({ type: 'error', error: mapped.error, code: mapped.code, images, usage, storageMode });
                 }
             });
             const response = new Response(readable, {
@@ -155,20 +123,35 @@ export async function POST(request: NextRequest) {
             return response;
         }
 
-        const result = mode === 'generate'
-            ? await openai.images.generate(baseParams, options)
-            : await openai.images.edit(editParams, options);
-        if (!Array.isArray(result.data) || !result.data.length) {
-            throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
-        }
+        const result =
+            mode === 'generate'
+                ? await openai.images.generate(baseParams, options)
+                : await openai.images.edit(editParams, options);
         const images: SavedImage[] = [];
-        for (const [index, image] of result.data.entries()) {
-            images.push(await saveImage(image.b64_json, index));
+        const batch = Array.isArray(result.data) ? result.data : [];
+        for (const image of batch) {
+            // A missing item must not discard earlier paid results or prevent later ones being saved.
+            const saved = await saveImage(image?.b64_json);
+            if (saved) images.push(saved);
         }
-        return NextResponse.json({ images, usage: result.usage }, { headers: { 'Cache-Control': 'no-store' } });
+        if (!images.length) throw new ImageRequestError(502, 'empty_response', '上游没有返回完整图片，未自动重试。');
+        const incomplete = images.length < imageParams.n || images.length < batch.length;
+        const warning = incomplete
+            ? {
+                  code: 'partial_response',
+                  message: `本次请求 ${imageParams.n} 张，收到 ${images.length} 张完整图片。未自动重试，请先下载原图并核对用量。`
+              }
+            : undefined;
+        return NextResponse.json(
+            { images, usage: result.usage, storageMode, warning },
+            { headers: { 'Cache-Control': 'no-store' } }
+        );
     } catch (error) {
-        const mapped = mapImageError(error);
-        return NextResponse.json({ error: mapped.error, code: mapped.code }, { status: mapped.status, headers: { 'Cache-Control': 'no-store' } });
+        const mapped = mapImageError(task?.signal.aborted ? task.signal.reason : error);
+        return NextResponse.json(
+            { error: mapped.error, code: mapped.code },
+            { status: mapped.status, headers: { 'Cache-Control': 'no-store' } }
+        );
     } finally {
         if (!streamOwnsLease) finish();
     }

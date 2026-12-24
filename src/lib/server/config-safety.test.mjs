@@ -1,14 +1,14 @@
+import { OpenAIConfigStore } from './config-store.ts';
+import { mapImageError } from './image-errors.ts';
+import { ImageTaskGate } from './image-task.ts';
+import { createOpenAIClient } from './openai-client.ts';
+import { assertAppPassword, assertWorkbenchOrigin, readLimitedJson } from './request-security.ts';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { OpenAIConfigStore } from './config-store.ts';
-import { mapImageError } from './image-errors.ts';
-import { ImageTaskGate } from './image-task.ts';
-import { createOpenAIClient } from './openai-client.ts';
-import { assertAppPassword, assertWorkbenchOrigin, readLimitedJson } from './request-security.ts';
 
 async function fixture(t, envApiKey = 'test-env-secret') {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'openapi-config-test-'));
@@ -61,9 +61,14 @@ test('a failed atomic replacement preserves the previous key and removes its tem
     await store.save('test-original-secret');
     const failingStore = new OpenAIConfigStore({
         ...options,
-        rename: async () => { throw new Error(`test-new-secret ${filePath}`); }
+        rename: async () => {
+            throw new Error(`test-new-secret ${filePath}`);
+        }
     });
-    await assert.rejects(failingStore.save('test-new-secret'), hasSafeError('config_write_failed', 500, ['test-new-secret', filePath]));
+    await assert.rejects(
+        failingStore.save('test-new-secret'),
+        hasSafeError('config_write_failed', 500, ['test-new-secret', filePath])
+    );
     assert.equal((await createOpenAIClient(store)).apiKey, 'test-original-secret');
     assert.deepEqual(await fs.readdir(directory), ['openai-config.json']);
     // Failure must also release the gate.
@@ -79,7 +84,10 @@ test('damaged, oversized or unreadable local configuration never silently falls 
         'x'.repeat(8193)
     ]) {
         await fs.writeFile(filePath, content);
-        await assert.rejects(store.status(), hasSafeError('config_read_failed', 500, ['test-private-broken', filePath, content]));
+        await assert.rejects(
+            store.status(),
+            hasSafeError('config_read_failed', 500, ['test-private-broken', filePath, content])
+        );
     }
     await fs.unlink(filePath);
     await fs.mkdir(filePath);
@@ -89,38 +97,42 @@ test('damaged, oversized or unreadable local configuration never silently falls 
     assert.deepEqual(await store.status(), { configured: true, source: 'local' });
 });
 
-test('configuration mutations share the generation gate, including the full atomic write', { timeout: 3000 }, async (t) => {
-    const { store, gate, options } = await fixture(t);
-    const releaseGeneration = gate.acquire();
-    await assert.rejects(store.save('test-busy'), hasSafeError('busy', 409));
-    await assert.rejects(store.clear(), hasSafeError('busy', 409));
-    releaseGeneration();
-    const started = Promise.withResolvers();
-    const finish = Promise.withResolvers();
-    const delayedStore = new OpenAIConfigStore({
-        ...options,
-        rename: async (...args) => {
-            started.resolve();
-            await finish.promise;
-            await fs.rename(...args);
-        }
-    });
-    const saving = delayedStore.save('test-delayed');
-    try {
-        await started.promise;
-        assert.equal(gate.acquire(), undefined);
-        await assert.rejects(store.save('test-racing'), hasSafeError('busy', 409));
+test(
+    'configuration mutations share the generation gate, including the full atomic write',
+    { timeout: 3000 },
+    async (t) => {
+        const { store, gate, options } = await fixture(t);
+        const releaseGeneration = gate.acquire();
+        await assert.rejects(store.save('test-busy'), hasSafeError('busy', 409));
         await assert.rejects(store.clear(), hasSafeError('busy', 409));
-        assert.deepEqual(await store.status(), { configured: true, source: 'env' });
-    } finally {
-        finish.resolve();
-        await saving;
+        releaseGeneration();
+        const started = Promise.withResolvers();
+        const finish = Promise.withResolvers();
+        const delayedStore = new OpenAIConfigStore({
+            ...options,
+            rename: async (...args) => {
+                started.resolve();
+                await finish.promise;
+                await fs.rename(...args);
+            }
+        });
+        const saving = delayedStore.save('test-delayed');
+        try {
+            await started.promise;
+            assert.equal(gate.acquire(), undefined);
+            await assert.rejects(store.save('test-racing'), hasSafeError('busy', 409));
+            await assert.rejects(store.clear(), hasSafeError('busy', 409));
+            assert.deepEqual(await store.status(), { configured: true, source: 'env' });
+        } finally {
+            finish.resolve();
+            await saving;
+        }
+        const releaseAfterSave = gate.acquire();
+        assert.equal(typeof releaseAfterSave, 'function');
+        releaseAfterSave();
+        assert.equal((await createOpenAIClient(store)).apiKey, 'test-delayed');
     }
-    const releaseAfterSave = gate.acquire();
-    assert.equal(typeof releaseAfterSave, 'function');
-    releaseAfterSave();
-    assert.equal((await createOpenAIClient(store)).apiKey, 'test-delayed');
-});
+);
 
 test('clients always use the official API with no retries, for both environment and local keys', async (t) => {
     const { store } = await fixture(t);
@@ -146,7 +158,9 @@ test('clients always use the official API with no retries, for both environment 
 test('mutations require an exact loopback host/origin pair and reject cross-site and DNS-rebinding hosts', () => {
     const request = (headers) => new Request('http://127.0.0.1:3000/api/config', { method: 'PUT', headers });
     for (const host of ['127.0.0.1:3000', 'localhost:3000', '[::1]:3000']) {
-        assert.doesNotThrow(() => assertWorkbenchOrigin(request({ host, origin: `http://${host}`, 'sec-fetch-site': 'same-origin' })));
+        assert.doesNotThrow(() =>
+            assertWorkbenchOrigin(request({ host, origin: `http://${host}`, 'sec-fetch-site': 'same-origin' }))
+        );
     }
     const invalidHeaders = [
         { host: '127.0.0.1:3000' },
@@ -167,9 +181,11 @@ test('mutations require an exact loopback host/origin pair and reject cross-site
 test('an HTTPS deployment accepts only its configured host and origin through the HTTP upstream', () => {
     const host = '[2001:db8::24]';
     const origin = `https://${host}`;
-    const request = (headers = {}) => new Request('http://127.0.0.1:3100/api/config', {
-        method: 'PUT', headers: { host, origin, 'sec-fetch-site': 'same-origin', ...headers }
-    });
+    const request = (headers = {}) =>
+        new Request('http://127.0.0.1:3100/api/config', {
+            method: 'PUT',
+            headers: { host, origin, 'sec-fetch-site': 'same-origin', ...headers }
+        });
     const invalidOrigin = hasSafeError('invalid_origin', 403);
     assert.throws(() => assertWorkbenchOrigin(request()), invalidOrigin);
     assert.doesNotThrow(() => assertWorkbenchOrigin(request(), origin));
@@ -195,28 +211,49 @@ test('password failures retain the distinct code and never expose the supplied h
     assert.doesNotThrow(() => assertAppPassword(hash, password));
     assert.doesNotThrow(() => assertAppPassword(undefined, ''));
     for (const value of [undefined, password, 'a'.repeat(64), 'x'.repeat(64)]) {
-        assert.throws(() => assertAppPassword(value, password), hasSafeError('invalid_password', 401, [password, hash]));
+        assert.throws(
+            () => assertAppPassword(value, password),
+            hasSafeError('invalid_password', 401, [password, hash])
+        );
     }
 });
 
 test('JSON parsing limits the actual body even without a trustworthy content-length and hides malformed input', async () => {
-    const request = (body, headers = {}) => new Request('http://127.0.0.1:3000/api/config', {
-        method: 'PUT', body, headers: { 'Content-Type': 'application/json', ...headers }
-    });
+    const request = (body, headers = {}) =>
+        new Request('http://127.0.0.1:3000/api/config', {
+            method: 'PUT',
+            body,
+            headers: { 'Content-Type': 'application/json', ...headers }
+        });
     assert.deepEqual(await readLimitedJson(request('{"apiKey":"test-key"}')), { apiKey: 'test-key' });
-    await assert.rejects(readLimitedJson(request('{"apiKey":"test-secret-malformed')), hasSafeError('invalid_config', 400, ['test-secret-malformed']));
+    await assert.rejects(
+        readLimitedJson(request('{"apiKey":"test-secret-malformed')),
+        hasSafeError('invalid_config', 400, ['test-secret-malformed'])
+    );
     for (const body of ['null', '[]', '"test-secret"']) {
         await assert.rejects(readLimitedJson(request(body)), hasSafeError('invalid_config', 400, ['test-secret']));
     }
-    await assert.rejects(readLimitedJson(request('{}', { 'Content-Type': 'text/plain' })), hasSafeError('unsupported_media_type', 415));
-    await assert.rejects(readLimitedJson(request('x'.repeat(8193), { 'Content-Length': '1' })), hasSafeError('payload_too_large', 413));
-    await assert.rejects(readLimitedJson(request('{}', { 'Content-Length': '8193' })), hasSafeError('payload_too_large', 413));
+    await assert.rejects(
+        readLimitedJson(request('{}', { 'Content-Type': 'text/plain' })),
+        hasSafeError('unsupported_media_type', 415)
+    );
+    await assert.rejects(
+        readLimitedJson(request('x'.repeat(8193), { 'Content-Length': '1' })),
+        hasSafeError('payload_too_large', 413)
+    );
+    await assert.rejects(
+        readLimitedJson(request('{}', { 'Content-Length': '8193' })),
+        hasSafeError('payload_too_large', 413)
+    );
 });
 
 test('invalid key input never reaches disk or appears in a validation error', async (t) => {
     const { store, directory } = await fixture(t);
     for (const value of [undefined, '', 'test-secret\r\ninjected', 'test secret', 'x'.repeat(4097)]) {
-        await assert.rejects(store.save(value), hasSafeError('invalid_config', 400, ['test-secret', 'injected', 'test secret']));
+        await assert.rejects(
+            store.save(value),
+            hasSafeError('invalid_config', 400, ['test-secret', 'injected', 'test secret'])
+        );
     }
     assert.deepEqual(await fs.readdir(directory), []);
 });

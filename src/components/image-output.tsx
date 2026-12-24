@@ -1,293 +1,498 @@
 'use client';
 
+import { PromptIdeas } from '@/components/composer-controls';
+import { HistoryThumbnail } from '@/components/history-thumbnail';
+import { ImageViewport } from '@/components/image-viewport';
 import { Button } from '@/components/ui/button';
-import { cn } from '@/lib/utils';
+import { db } from '@/lib/db';
+import type { DisplayImage, ResultImage } from '@/lib/history-types';
 import {
-    Loader2,
-    Send,
-    Grid,
+    Check,
+    ChevronLeft,
+    ChevronRight,
+    Columns2,
     Download,
-    Image as ImageIcon,
-    Info,
-    FolderOpen,
-    CircleDashed,
-    CircleCheck
+    Grid2X2,
+    ImageIcon,
+    ImageOff,
+    ImagePlus,
+    Loader2,
+    Mouse,
+    RefreshCw,
+    Square,
+    SquarePen,
+    Sparkles
 } from 'lucide-react';
 import Image from 'next/image';
 import * as React from 'react';
 
-function ElapsedTimer({ startTime, className }: { startTime: number; className?: string }) {
+function ElapsedTimer({ start }: { start: number }) {
     const [now, setNow] = React.useState(() => Date.now());
     React.useEffect(() => {
-        const id = setInterval(() => setNow(Date.now()), 100);
-        return () => clearInterval(id);
+        const timer = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(timer);
     }, []);
-    return <span className={cn('tabular-nums', className)}>{Math.max(0, (now - startTime) / 1000).toFixed(1)} 秒</span>;
+    return <span className='tabular-nums'>{Math.max(0, Math.floor((now - start) / 1000))} 秒</span>;
 }
 
-type ImageInfo = {
-    path: string;
-    filename: string;
-};
+// Persisted browser images get one short-lived URL. Temporary originals belong to the recovery banner.
+function useSelectedOriginal(image: ResultImage | undefined, attempt: number): DisplayImage | null | undefined {
+    const [read, setRead] = React.useState<{ image: ResultImage; path: string | null }>();
+    React.useEffect(() => {
+        if (!image || image.path !== undefined) return;
+        let active = true;
+        let url: string | undefined;
+        void db.images
+            .get(image.filename)
+            .then((record) => {
+                if (!active) return;
+                if (record?.blob) url = URL.createObjectURL(record.blob);
+                setRead({ image, path: url ?? null });
+            })
+            .catch(() => {
+                if (active) setRead({ image, path: null });
+            });
+        return () => {
+            active = false;
+            if (url) URL.revokeObjectURL(url);
+            setRead(undefined);
+        };
+    }, [image, attempt]);
+    if (!image || image.path !== undefined) return image;
+    if (read?.image !== image) return undefined;
+    return read.path ? { ...image, path: read.path } : null;
+}
 
 type ImageOutputProps = {
-    imageBatch: ImageInfo[] | null;
+    imageBatch: ResultImage[] | null;
     viewMode: 'grid' | number;
     onViewChange: (view: 'grid' | number) => void;
-    altText?: string;
     isLoading: boolean;
     loadingStartTime: number | null;
-    onSendToEdit: (filename: string) => void;
+    onSendToEdit: (image: DisplayImage) => void;
     currentMode: 'generate' | 'edit';
     baseImagePreviewUrl: string | null;
     streamingPreviewImages?: Map<number, string>;
+    onPickIdea?: (text: string) => void;
+    onChooseFiles?: () => void;
+    configured: boolean | null;
+    compareImageUrl?: string;
+    onCancel?: () => void;
+    isCancelling?: boolean;
+    taskMode?: 'generate' | 'edit' | null;
 };
 
-const getGridColsClass = (count: number): string => {
-    if (count <= 1) return 'grid-cols-1';
-    if (count <= 4) return 'grid-cols-2';
-    if (count <= 9) return 'grid-cols-3';
-    return 'grid-cols-3';
-};
-
-export function ImageOutput({
+export const ImageOutput = React.memo(function ImageOutput({
     imageBatch,
     viewMode,
     onViewChange,
-    altText = '生成的图片',
     isLoading,
     loadingStartTime,
     onSendToEdit,
     currentMode,
     baseImagePreviewUrl,
-    streamingPreviewImages
+    streamingPreviewImages,
+    configured,
+    onPickIdea,
+    onChooseFiles,
+    compareImageUrl,
+    onCancel,
+    isCancelling = false,
+    taskMode = null
 }: ImageOutputProps) {
-    const handleSendClick = () => {
-        // Send to edit only works when a single image is selected
-        if (typeof viewMode === 'number' && imageBatch && imageBatch[viewMode]) {
-            onSendToEdit(imageBatch[viewMode].filename);
-        }
+    const [failed, setFailed] = React.useState<Record<string, boolean>>({});
+    const [reload, setReload] = React.useState<Record<string, number>>({});
+    const current = typeof viewMode === 'number' ? imageBatch?.[viewMode] : undefined;
+    const [readAttempt, setReadAttempt] = React.useState(0);
+    const selected = useSelectedOriginal(current, readAttempt);
+    const [heldComparison, setHeldComparison] = React.useState<{ result: string; original: string } | null>(null);
+    const releaseComparison = React.useCallback(() => setHeldComparison(null), []);
+    React.useEffect(() => {
+        window.addEventListener('blur', releaseComparison);
+        const hide = () => {
+            if (document.hidden) releaseComparison();
+        };
+        document.addEventListener('visibilitychange', hide);
+        return () => {
+            window.removeEventListener('blur', releaseComparison);
+            document.removeEventListener('visibilitychange', hide);
+        };
+    }, [releaseComparison]);
+    const canCompare =
+        !isLoading &&
+        currentMode === 'edit' &&
+        !!selected &&
+        !!compareImageUrl &&
+        !failed[selected.path] &&
+        !failed[compareImageUrl];
+    const comparing =
+        canCompare && heldComparison?.result === selected?.path && heldComparison?.original === compareImageUrl;
+    const preview = streamingPreviewImages?.size ? Array.from(streamingPreviewImages.values()).at(-1) : null;
+    const base = currentMode === 'edit' ? baseImagePreviewUrl : null;
+    const readingForEdit = isLoading && !loadingStartTime && !taskMode;
+    const visible =
+        isLoading && !readingForEdit
+            ? preview
+            : comparing
+              ? compareImageUrl
+              : (selected?.path ?? (!imageBatch?.length ? base : null));
+    const showGrid = !isLoading && viewMode === 'grid' && !!imageBatch?.length;
+    const returnTo = React.useRef<ResultImage | undefined>(undefined);
+    const source = (path: string) =>
+        reload[path] && !path.startsWith('blob:') && !path.startsWith('data:') ? `${path}?retry=${reload[path]}` : path;
+    const fail = (path: string) => setFailed((previous) => (previous[path] ? previous : { ...previous, [path]: true }));
+    const retry = (path: string) => {
+        setFailed((previous) => ({ ...previous, [path]: false }));
+        setReload((previous) => ({ ...previous, [path]: Date.now() }));
     };
-
-    const showCarousel = imageBatch && imageBatch.length > 1;
-    const isSingleImageView = typeof viewMode === 'number';
-    const selectedImage = isSingleImageView && imageBatch ? imageBatch[viewMode] : null;
-    const hasImages = Boolean(imageBatch?.length);
-    const latestPreview =
-        streamingPreviewImages && streamingPreviewImages.size > 0
-            ? Array.from(streamingPreviewImages.values()).at(-1)
-            : null;
+    const loadingLabel = isCancelling
+        ? '正在停止，请稍候'
+        : !loadingStartTime && !taskMode
+          ? '正在读取原图'
+          : taskMode === 'edit'
+            ? preview
+                ? '正在编辑预览'
+                : '正在编辑'
+            : preview
+              ? '正在生成预览'
+              : '正在生成';
+    const comparisonControl =
+        selected && compareImageUrl && currentMode === 'edit' ? (
+            <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='studio-compare touch-none select-none'
+                title={canCompare ? '按住查看提交时的参考图，松开返回结果' : '参考图或结果不可用'}
+                aria-label='按住查看原图'
+                aria-pressed={comparing}
+                disabled={!canCompare}
+                onPointerDown={(event) => {
+                    if (event.button !== 0 || !event.isPrimary) return;
+                    event.preventDefault();
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    setHeldComparison({ result: selected.path, original: compareImageUrl });
+                }}
+                onPointerUp={releaseComparison}
+                onPointerCancel={releaseComparison}
+                onLostPointerCapture={releaseComparison}
+                onBlur={releaseComparison}
+                onKeyDown={(event) => {
+                    if (event.key === ' ' || event.key === 'Enter') {
+                        event.preventDefault();
+                        setHeldComparison({ result: selected.path, original: compareImageUrl });
+                    }
+                }}
+                onKeyUp={(event) => {
+                    if (event.key === ' ' || event.key === 'Enter') {
+                        event.preventDefault();
+                        releaseComparison();
+                    }
+                }}>
+                <Columns2 />
+                <span>按住查看原图</span>
+                <span className='studio-short-compare'>按住对比</span>
+            </Button>
+        ) : null;
+    const showBatch = () => {
+        returnTo.current = current;
+        onViewChange('grid');
+    };
+    const unavailable = (path?: string) => (
+        <div className='studio-image-error' role='status'>
+            <ImageOff size={28} strokeWidth={1.2} />
+            <p>原图不可用</p>
+            <span>文件可能已删除或无法读取，历史参数仍然保留。</span>
+            {!path?.startsWith('blob:') && (
+                <Button
+                    variant='ghost'
+                    size='sm'
+                    onClick={() => (path ? retry(path) : setReadAttempt((value) => value + 1))}>
+                    <RefreshCw size={14} />
+                    重新读取
+                </Button>
+            )}
+        </div>
+    );
 
     return (
         <section
-            className='studio-panel border-border bg-card flex h-full min-h-[460px] w-full flex-col overflow-hidden rounded-2xl border'
-            aria-label='预览画布'>
-            <header className='border-border flex h-[60px] shrink-0 items-center justify-between gap-4 border-b px-5'>
-                <h2 className='text-foreground flex items-center gap-2.5 text-[15px] font-semibold'>
-                    <ImageIcon className='size-[18px]' strokeWidth={1.65} />
-                    预览画布
-                </h2>
-                <span className='text-muted-foreground flex items-center gap-2 text-xs' role='status'>
-                    {isLoading ? (
-                        <Loader2 className='size-3.5 animate-spin' />
-                    ) : hasImages ? (
-                        <CircleCheck className='text-primary size-3.5' />
+            className='studio-output focus-visible:outline-ring focus-visible:outline-2'
+            aria-label='预览画布'
+            tabIndex={-1}
+            onKeyDown={(event) => {
+                if (
+                    event.ctrlKey ||
+                    event.altKey ||
+                    event.metaKey ||
+                    isLoading ||
+                    typeof viewMode !== 'number' ||
+                    !imageBatch ||
+                    imageBatch.length < 2
+                )
+                    return;
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    showBatch();
+                } else if (event.key === 'PageUp' || event.key === 'PageDown') {
+                    event.preventDefault();
+                    const next = viewMode + (event.key === 'PageUp' ? -1 : 1);
+                    if (next < 0 || next >= imageBatch.length) return;
+                    event.currentTarget.focus({ preventScroll: true });
+                    onViewChange(next);
+                }
+            }}>
+            <div className='studio-canvas' data-empty={(!visible && !imageBatch?.length && !isLoading) || undefined}>
+                {showGrid ? (
+                    <div className='studio-image-grid' data-count={imageBatch!.length}>
+                        {imageBatch!.map((image, index) => (
+                            <button
+                                type='button'
+                                data-slot='image-button'
+                                className='studio-image-tile'
+                                key={`${image.storageMode}:${image.filename}`}
+                                ref={(tile) => {
+                                    if (!tile || image !== returnTo.current) return;
+                                    returnTo.current = undefined;
+                                    tile.focus();
+                                }}
+                                onClick={(event) => {
+                                    event.currentTarget.closest('section')?.focus({ preventScroll: true });
+                                    onViewChange(index);
+                                }}
+                                aria-label={`查看第 ${index + 1} 张图片`}>
+                                <HistoryThumbnail
+                                    grid
+                                    filename={image.filename}
+                                    mode={image.storageMode}
+                                    temporaryUrl={image.storageMode === 'indexeddb' ? image.path : undefined}
+                                    alt={`生成的第 ${index + 1} 张图片`}
+                                />
+                                <span className='studio-image-number'>{index + 1}</span>
+                            </button>
+                        ))}
+                    </div>
+                ) : !isLoading && current && !selected ? (
+                    selected === null ? (
+                        unavailable()
                     ) : (
-                        <CircleDashed className='size-3.5' />
-                    )}
-                    {isLoading ? '生成中' : hasImages ? '已完成' : '等待生成'}
-                </span>
-            </header>
-            <div
-                className='bg-canvas relative flex min-h-[320px] w-full flex-1 items-center justify-center overflow-hidden p-5 sm:p-7'
-                style={{
-                    backgroundImage: 'radial-gradient(circle, var(--canvas-dot) 1px, transparent 1px)',
-                    backgroundSize: '20px 20px'
-                }}>
-                {isLoading ? (
-                    latestPreview ? (
-                        <div className='relative flex h-full w-full items-center justify-center'>
+                        <span className='text-muted-foreground text-sm' role='status'>
+                            正在读取原图…
+                        </span>
+                    )
+                ) : visible ? (
+                    failed[visible] ? (
+                        unavailable(visible)
+                    ) : selected && (!isLoading || readingForEdit) ? (
+                        <ImageViewport
+                            key={source(selected.path)}
+                            src={source(selected.path)}
+                            comparisonSrc={currentMode === 'edit' ? compareImageUrl : undefined}
+                            comparing={comparing}
+                            comparisonControl={comparisonControl}
+                            onError={() => fail(selected.path)}
+                            onComparisonError={() => compareImageUrl && fail(compareImageUrl)}
+                        />
+                    ) : (
+                        <div className='studio-image-frame'>
                             <Image
-                                src={latestPreview}
-                                alt='生成过程中的预览图片'
+                                key={source(visible)}
+                                src={source(visible)}
+                                alt={isLoading ? '生成过程中的预览图片' : '编辑参考图'}
                                 fill
-                                sizes='(max-width: 1023px) 90vw, 65vw'
-                                className='rounded-lg object-contain'
+                                sizes='(max-width: 767px) 95vw, 70vw'
+                                className='object-contain'
                                 loading='eager'
                                 unoptimized
+                                onError={() => fail(visible)}
                             />
-                            <div className='border-border bg-card/95 text-foreground absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full border px-4 py-2 whitespace-nowrap'>
-                                <Loader2 className='text-primary size-4 animate-spin' />
-                                <p className='text-sm'>正在生成预览…</p>
-                                {loadingStartTime !== null && (
-                                    <ElapsedTimer
-                                        startTime={loadingStartTime}
-                                        className='text-muted-foreground text-xs'
-                                    />
-                                )}
-                            </div>
-                        </div>
-                    ) : currentMode === 'edit' && baseImagePreviewUrl ? (
-                        <div className='relative flex h-full w-full items-center justify-center'>
-                            <Image
-                                src={baseImagePreviewUrl}
-                                alt='待编辑的原图'
-                                fill
-                                style={{ objectFit: 'contain' }}
-                                className='blur-md filter'
-                                unoptimized
-                            />
-                            <div className='bg-background/65 text-foreground absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-xl'>
-                                <Loader2 className='text-primary size-7 animate-spin' />
-                                <p>正在编辑图片…</p>
-                                {loadingStartTime !== null && (
-                                    <ElapsedTimer
-                                        startTime={loadingStartTime}
-                                        className='text-muted-foreground text-xs'
-                                    />
-                                )}
-                            </div>
-                        </div>
-                    ) : (
-                        <div className='text-foreground flex flex-col items-center justify-center gap-4'>
-                            <Loader2 className='text-primary size-8 animate-spin' />
-                            <p className='text-sm'>正在让想法成像…</p>
-                            {loadingStartTime !== null && (
-                                <ElapsedTimer startTime={loadingStartTime} className='text-muted-foreground text-xs' />
-                            )}
                         </div>
                     )
-                ) : imageBatch && imageBatch.length > 0 ? (
-                    viewMode === 'grid' ? (
-                        <div
-                            className={cn(
-                                'grid max-h-full w-full max-w-full gap-3 overflow-y-auto p-1',
-                                getGridColsClass(imageBatch.length)
-                            )}>
-                            {imageBatch.map((img, index) => (
-                                <button
-                                    type='button'
-                                    key={img.filename}
-                                    onClick={() => onViewChange(index)}
-                                    aria-label={`查看第 ${index + 1} 张图片`}
-                                    className='border-border bg-card hover:border-primary/60 focus-visible:outline-primary relative aspect-square overflow-hidden rounded-xl border transition-colors focus-visible:outline-2'>
-                                    <Image
-                                        src={img.path}
-                                        alt={`第 ${index + 1} 张生成图片`}
-                                        fill
-                                        style={{ objectFit: 'contain' }}
-                                        sizes='(max-width: 768px) 50vw, (max-width: 1024px) 33vw, 25vw'
-                                        unoptimized
-                                    />
-                                </button>
-                            ))}
+                ) : isLoading ? (
+                    <div className='studio-generating'>
+                        <Loader2 className='animate-spin' aria-hidden />
+                        <div className='studio-progress' role='status'>
+                            <p>{loadingLabel}</p>
+                            {loadingStartTime && <ElapsedTimer start={loadingStartTime} />}
                         </div>
-                    ) : imageBatch[viewMode] ? (
-                        <div className='relative h-full min-h-[280px] w-full'>
-                            <Image
-                                src={imageBatch[viewMode].path}
-                                alt={altText}
-                                fill
-                                sizes='(max-width: 1023px) 90vw, 65vw'
-                                className='rounded-lg object-contain'
-                                loading='eager'
-                                unoptimized
-                            />
-                        </div>
-                    ) : (
-                        <div className='text-muted-foreground text-center text-sm'>
-                            <p>图片显示失败，请从历史记录重新选择。</p>
-                        </div>
-                    )
+                        <span>
+                            {isCancelling
+                                ? '已完成的图片会保留'
+                                : readingForEdit
+                                  ? '读取完成后可继续编辑'
+                                  : '完成后会保存到创作记录'}
+                        </span>
+                    </div>
                 ) : (
-                    <div className='flex max-w-md flex-col items-center px-2 text-center'>
-                        <ImageIcon className='text-muted-foreground/65 mb-6 size-14' strokeWidth={1.25} />
-                        <h3 className='text-foreground text-xl font-semibold tracking-tight sm:text-[23px]'>
-                            让想法在这里成像
-                        </h3>
-                        <p className='text-muted-foreground mt-3 text-sm leading-6'>
-                            写下画面描述，或上传参考图开始创作。
+                    <div className='studio-empty'>
+                        <span className='studio-empty-mark' aria-hidden='true'>
+                            <ImageIcon size={46} />
+                            <Sparkles size={25} />
+                        </span>
+                        <h2>{currentMode === 'edit' ? '从参考图开始' : '从一个画面开始'}</h2>
+                        <p>
+                            {currentMode === 'edit'
+                                ? '选择要修改的图片，再描述希望保留和改变的部分。'
+                                : configured === false
+                                  ? '先试写画面描述，配置 API 后即可生成。'
+                                  : onPickIdea
+                                    ? '写下画面描述，或选一个灵感开始创作。'
+                                    : '生成的图片会在这里显示。'}
                         </p>
-                        <p className='text-muted-foreground/75 mt-6 text-xs tracking-wide'>
-                            支持文生图 · 参考图 · 局部编辑
-                        </p>
+                        {currentMode === 'edit' ? (
+                            <Button
+                                type='button'
+                                variant='outline'
+                                onClick={onChooseFiles}
+                                disabled={!onChooseFiles}
+                                title={!onChooseFiles ? '请先完成编辑草稿恢复' : undefined}>
+                                <ImagePlus />
+                                选择参考图
+                            </Button>
+                        ) : onPickIdea ? (
+                            <PromptIdeas mode='generate' compact onPick={onPickIdea} disabled={false} />
+                        ) : null}
                     </div>
                 )}
             </div>
-
-            <footer className='border-border flex min-h-14 w-full shrink-0 flex-wrap items-center justify-between gap-3 border-t px-5 py-2.5'>
-                {!hasImages || isLoading ? (
-                    <>
-                        <p className='text-muted-foreground flex items-center gap-2 text-[11px] leading-5 sm:text-xs'>
-                            <Info className='size-3.5 shrink-0' />
-                            生成后可下载原图，或继续编辑
-                        </p>
-                        <span className='text-muted-foreground flex shrink-0 items-center gap-2 text-[11px] sm:text-xs'>
-                            <FolderOpen className='size-3.5' />
-                            工作台存储
-                        </span>
-                    </>
-                ) : (
-                    <>
-                        {showCarousel && (
-                            <div className='bg-muted/50 flex max-w-full items-center gap-1.5 overflow-x-auto rounded-lg p-1'>
+            {(isLoading || !!imageBatch?.length || base) && (
+                <footer className='studio-canvas-footer'>
+                    {isLoading ? (
+                        <>
+                            {preview || readingForEdit ? (
+                                <div className='studio-progress' role='status'>
+                                    <Loader2 size={16} className='animate-spin' />
+                                    {loadingLabel}
+                                    {loadingStartTime && <ElapsedTimer start={loadingStartTime} />}
+                                </div>
+                            ) : (
+                                <span className='text-muted-foreground text-xs'>可随时停止本次请求</span>
+                            )}
+                            {onCancel && (
                                 <Button
-                                    variant={viewMode === 'grid' ? 'secondary' : 'ghost'}
-                                    size='icon'
-                                    className='size-8 rounded-md p-1'
-                                    onClick={() => onViewChange('grid')}
-                                    aria-label='显示网格视图'>
-                                    <Grid />
+                                    type='button'
+                                    variant='danger'
+                                    className='studio-stop'
+                                    size='sm'
+                                    onClick={onCancel}
+                                    disabled={isCancelling}>
+                                    <Square className='size-3 fill-current' />
+                                    {isCancelling ? '正在停止…' : readingForEdit ? '取消读取' : '停止任务'}
                                 </Button>
-                                {imageBatch.map((img, index) => (
+                            )}
+                        </>
+                    ) : imageBatch?.length ? (
+                        <>
+                            {showGrid ? (
+                                <>
+                                    <span className='flex items-center gap-2'>
+                                        <Grid2X2 size={16} />共 {imageBatch.length} 张
+                                    </span>
+                                    <span>选择一张图片查看原图</span>
+                                </>
+                            ) : imageBatch.length > 1 && typeof viewMode === 'number' ? (
+                                <div className='studio-batch-nav'>
                                     <Button
-                                        key={img.filename}
+                                        type='button'
+                                        variant='outline'
+                                        size='icon'
+                                        onClick={showBatch}
+                                        aria-label='显示网格视图'
+                                        title='返回网格（Esc）'>
+                                        <Grid2X2 />
+                                    </Button>
+                                    <Button
+                                        type='button'
                                         variant='ghost'
                                         size='icon'
-                                        className={cn(
-                                            'size-8 overflow-hidden rounded-md p-0.5',
-                                            viewMode === index
-                                                ? 'ring-primary ring-offset-card ring-1 ring-offset-1'
-                                                : 'opacity-60 hover:opacity-100'
-                                        )}
-                                        onClick={() => onViewChange(index)}
-                                        aria-label={`查看第 ${index + 1} 张图片`}>
-                                        <Image
-                                            src={img.path}
-                                            alt={`第 ${index + 1} 张图片缩略图`}
-                                            width={28}
-                                            height={28}
-                                            className='h-full w-full object-cover'
-                                            unoptimized
-                                        />
+                                        aria-label='上一张图片'
+                                        title={viewMode === 0 ? '已是第一张' : '上一张图片（Page Up）'}
+                                        disabled={viewMode === 0}
+                                        onClick={() => onViewChange(viewMode - 1)}>
+                                        <ChevronLeft />
                                     </Button>
-                                ))}
-                            </div>
-                        )}
-
-                        {!showCarousel && (
-                            <span className='text-muted-foreground min-w-0 truncate text-xs'>
-                                {selectedImage?.filename}
-                            </span>
-                        )}
-                        {selectedImage && (
-                            <div className='ml-auto flex shrink-0 items-center gap-2'>
-                                <Button asChild variant='outline' size='sm' className='shrink-0'>
-                                    <a href={selectedImage.path} download={selectedImage.filename}>
-                                        <Download data-icon='inline-start' />
-                                        下载原图
-                                    </a>
-                                </Button>
-                                <Button size='sm' onClick={handleSendClick} className='shrink-0'>
-                                    <Send data-icon='inline-start' />
-                                    继续编辑
-                                </Button>
-                            </div>
-                        )}
-                        {viewMode === 'grid' && <span className='text-muted-foreground text-xs'>选择图片查看原图</span>}
-                    </>
-                )}
-            </footer>
+                                    <span aria-live='polite' className='tabular-nums'>
+                                        {viewMode + 1} / {imageBatch.length}
+                                    </span>
+                                    <Button
+                                        type='button'
+                                        variant='ghost'
+                                        size='icon'
+                                        aria-label='下一张图片'
+                                        title={
+                                            viewMode === imageBatch.length - 1
+                                                ? '已是最后一张'
+                                                : '下一张图片（Page Down）'
+                                        }
+                                        disabled={viewMode === imageBatch.length - 1}
+                                        onClick={() => onViewChange(viewMode + 1)}>
+                                        <ChevronRight />
+                                    </Button>
+                                </div>
+                            ) : selected && !failed[selected.path] ? (
+                                <span className='studio-pan-hint'>
+                                    <Mouse size={15} />
+                                    滚轮缩放 · 拖动平移
+                                </span>
+                            ) : null}
+                            {selected && (
+                                <div className='studio-image-actions'>
+                                    {failed[selected.path] ? (
+                                        <Button type='button' variant='outline' size='sm' disabled>
+                                            <Download />
+                                            下载原图
+                                        </Button>
+                                    ) : (
+                                        <DownloadOriginal key={selected.path} image={selected} />
+                                    )}
+                                    <Button
+                                        type='button'
+                                        size='sm'
+                                        variant='ink'
+                                        disabled={!!failed[selected.path]}
+                                        onClick={() => onSendToEdit(selected)}>
+                                        <SquarePen />
+                                        继续编辑
+                                    </Button>
+                                </div>
+                            )}
+                        </>
+                    ) : base ? (
+                        <span className='flex items-center gap-2'>
+                            <ImageIcon size={16} />
+                            参考图已就绪，可创建蒙版或直接编辑
+                        </span>
+                    ) : null}
+                </footer>
+            )}
         </section>
+    );
+});
+
+function DownloadOriginal({ image }: { image: DisplayImage }) {
+    const [started, setStarted] = React.useState(false);
+    React.useEffect(() => {
+        if (!started) return;
+        const timer = window.setTimeout(() => setStarted(false), 1800);
+        return () => window.clearTimeout(timer);
+    }, [started]);
+    return (
+        <Button asChild variant='outline' size='sm'>
+            <a
+                href={image.path}
+                download={image.filename}
+                aria-label='下载原图'
+                title={image.filename}
+                onClick={(event) => {
+                    if (event.detail > 1) {
+                        event.preventDefault();
+                        return;
+                    }
+                    setStarted(true);
+                }}>
+                {started ? <Check className='text-success' /> : <Download />}
+                <span aria-live='polite'>{started ? '开始下载' : '下载原图'}</span>
+            </a>
+        </Button>
     );
 }

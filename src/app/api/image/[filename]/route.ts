@@ -1,9 +1,11 @@
+import { isSavedImageFilename } from '@/lib/server/image-storage';
 import fs from 'fs/promises';
 import { lookup } from 'mime-types';
 import { NextRequest, NextResponse } from 'next/server';
+import { Readable } from 'node:stream';
 import path from 'path';
 
-// Base directory where images are stored (outside nextjs-app)
+// Generated files live in the workbench's dedicated image directory.
 const imageBaseDir = path.resolve(process.cwd(), 'generated-images');
 
 export async function GET(request: NextRequest, { params }: { params: Promise<{ filename: string }> }) {
@@ -13,32 +15,44 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
         return NextResponse.json({ error: 'Filename is required' }, { status: 400 });
     }
 
-    // Basic security: Prevent directory traversal
-    if (filename.includes('..') || filename.startsWith('/') || filename.startsWith('\\')) {
+    if (!isSavedImageFilename(filename)) {
         return NextResponse.json({ error: 'Invalid filename' }, { status: 400 });
     }
 
     const filepath = path.join(imageBaseDir, filename);
 
+    let file;
     try {
-        await fs.access(filepath);
-
-        const fileBuffer = await fs.readFile(filepath);
-
+        file = await fs.open(filepath, 'r');
+        const stat = await file.stat();
+        if (!stat.isFile()) {
+            await file.close();
+            return NextResponse.json({ error: 'Image not found' }, { status: 404 });
+        }
         const contentType = lookup(filename) || 'application/octet-stream';
-
-        return new NextResponse(fileBuffer, {
+        // The Node stream counts bytes, while the Web queue counts chunks. Bound both for slow downloads.
+        const stream = file.createReadStream({ highWaterMark: 64 * 1024, signal: request.signal, autoClose: true });
+        const body = Readable.toWeb(stream, { strategy: { highWaterMark: 1 } }) as ReadableStream<Uint8Array>;
+        return new NextResponse(body, {
             status: 200,
             headers: {
                 'Content-Type': contentType,
-                'Content-Length': fileBuffer.length.toString()
+                'Content-Length': String(stat.size),
+                'X-Content-Type-Options': 'nosniff',
+                'Cache-Control': 'private, no-cache'
             }
         });
     } catch (error: unknown) {
-        console.error(`Error serving image ${filename}:`, error);
-        if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+        await file?.close();
+        if (
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            (error.code === 'ENOENT' || error.code === 'EISDIR')
+        ) {
             return NextResponse.json({ error: 'Image not found' }, { status: 404 });
         }
+        console.error(`Error serving image ${filename}:`, error);
         return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
     }
 }

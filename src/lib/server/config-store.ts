@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import type { ApiConfigStatus } from '../api-config.ts';
 import { ImageRequestError } from './image-errors.ts';
 import { imageTaskGate, type ImageTaskGate } from './image-task.ts';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 
 const MAX_CONFIG_BYTES = 8192;
 const MAX_KEY_LENGTH = 4096;
@@ -63,7 +63,8 @@ export class OpenAIConfigStore {
         try {
             if (Buffer.byteLength(content, 'utf8') > MAX_CONFIG_BYTES) throw new Error('Invalid configuration file');
             const parsed: unknown = JSON.parse(content);
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid configuration file');
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+                throw new Error('Invalid configuration file');
             const config = parsed as Record<string, unknown>;
             if (config.version !== 1 || Object.keys(config).some((key) => !['version', 'apiKey'].includes(key))) {
                 throw new Error('Invalid configuration file');
@@ -86,11 +87,18 @@ export class OpenAIConfigStore {
             const temporaryPath = path.join(directory, `.openai-config-${randomUUID()}.tmp`);
             try {
                 await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-                await fs.writeFile(temporaryPath, `${JSON.stringify({ version: 1, apiKey })}\n`, { flag: 'wx', mode: 0o600 });
+                await fs.writeFile(temporaryPath, `${JSON.stringify({ version: 1, apiKey })}\n`, {
+                    flag: 'wx',
+                    mode: 0o600
+                });
                 await this.rename(temporaryPath, this.filePath);
                 return { configured: true, source: 'local' };
             } catch {
-                throw new ImageRequestError(500, 'config_write_failed', 'API 配置保存失败，请检查工作台配置目录是否可写。');
+                throw new ImageRequestError(
+                    500,
+                    'config_write_failed',
+                    'API 配置保存失败，请检查工作台配置目录是否可写。'
+                );
             } finally {
                 // The unique temporary path is the only file cleaned up on failure.
                 await fs.unlink(temporaryPath).catch(() => undefined);
@@ -104,7 +112,11 @@ export class OpenAIConfigStore {
                 await fs.unlink(this.filePath);
             } catch (error) {
                 if (!isMissingFile(error)) {
-                    throw new ImageRequestError(500, 'config_write_failed', 'API 配置清除失败，请检查工作台配置目录权限。');
+                    throw new ImageRequestError(
+                        500,
+                        'config_write_failed',
+                        'API 配置清除失败，请检查工作台配置目录权限。'
+                    );
                 }
             }
             return this.status();
@@ -124,7 +136,11 @@ export class OpenAIConfigStore {
     }
 
     private readError(): ImageRequestError {
-        return new ImageRequestError(500, 'config_read_failed', '页面 API 配置无法读取或已损坏，请重新保存 Key，或清除页面配置后使用环境配置。');
+        return new ImageRequestError(
+            500,
+            'config_read_failed',
+            '页面 API 配置无法读取或已损坏，请重新保存 Key，或清除页面配置后使用环境配置。'
+        );
     }
 }
 

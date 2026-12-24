@@ -1,9 +1,5 @@
-import OpenAI from 'openai';
 import { openAIConfigStore, type OpenAIConfigStore } from './config-store.ts';
-
-export async function isOpenAIConfigured(store: OpenAIConfigStore = openAIConfigStore): Promise<boolean> {
-    return (await store.status()).configured;
-}
+import OpenAI from 'openai';
 
 /** Importing a route does not require an API key. No automatic paid retries. */
 export async function createOpenAIClient(store: OpenAIConfigStore = openAIConfigStore): Promise<OpenAI | undefined> {

@@ -1,167 +1,72 @@
 # 本地中文版生图工作台
 
-本地运行与 Key 配置见 [中文启动说明](docs/local-setup.md)。运行 `npm ci`、`npm run dev` 后打开本机地址，在页面右上角“API 设置”中保存自己的 OpenAI API Key，即刻生效。支持石墨色浅色/深色主题。未配置 Key 时仍可查看界面。
+OpenImage 是一款本地图片创作工作台。使用 OpenAI Images API 生成、编辑图片，管理参考图、蒙版、原图和生成记录。支持浅色与深色主题，没有 API Key 时也可以浏览界面和调整参数。
 
-默认启动仅监听 `127.0.0.1`。在 IPv6 服务器上使用独立 HTTPS 入口，见 [IPv6 部署说明](docs/deploy-ipv6.md)。工作台按单人使用设计。变更和验证见 [开发记录](docs/dev-log.md)。
+桌面在左侧设置参数，右侧查看原图或绘制蒙版。手机通过“创作 / 画布 / 记录”切换视图。[界面与快捷键](docs/ui-design.md)
 
-# <img src="./public/favicon.svg" alt="Project Logo" width="30" height="30" style="vertical-align: middle; margin-right: 8px;"> GPT Image Playground
+## 本地启动
 
-A web-based playground to interact with OpenAI's GPT image models (`gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, and `gpt-image-2`) for generating and editing images.
+安装 **Node.js 24 或更新版本**，在项目目录运行：
 
-> **Note:** The playground defaults to `gpt-image-2.5-flare`, OpenAI's fast default model. All three models support arbitrary resolutions up to 4K (with constraint validation) and transparent backgrounds (preview on `gpt-image-2`). The `gpt-image-2.5` models add the `xhigh` and `max` quality tiers. Retired models (`gpt-image-1`, `gpt-image-1-mini`, `gpt-image-1.5`) can no longer be selected, but images generated with them remain visible in the history with their original cost breakdown.
-
-<p align="center">
-  <img src="./readme-images/interface.jpg" alt="Interface" width="900"/>
-</p>
-
-## ✨ Features
-
-*   **🎨 Image Generation Mode:** Create new images from text prompts.
-*   **🖌️ Image Editing Mode:** Modify existing images (up to 16 source images per request) based on text prompts and optional masks.
-*   **⚙️ Full API Parameter Control:** Access and adjust all relevant parameters supported by the OpenAI Images API directly through the UI, in both generate and edit mode (size, quality including the `xhigh`/`max` tiers, output format, compression, background, moderation, number of images).
-*   **📐 Custom Resolutions:** Pick from the 2048×2048, 3072×2048 or 2048×3072 presets or enter an arbitrary Width × Height with live validation against the model constraints (multiples of 16, max 3840px per edge, ≤ 3:1 aspect ratio, 655,360 to 8,294,400 total pixels).
-*   **🎭 Integrated Masking Tool:** Easily create or upload masks directly within the editing mode to specify areas for modification. Draw directly on the image to generate a mask.
-
-     > ⚠️ Please note that the GPT Image models' masking feature does not guarantee 100% control at this time. <br>1) [It's a known & acknowledged model limitation.](https://community.openai.com/t/gpt-image-1-problems-with-mask-edits/1240639/37) <br>2) [OpenAI are looking to address it in a future update.](https://community.openai.com/t/gpt-image-1-problems-with-mask-edits/1240639/41)
-<p align="center">
-  <img src="./readme-images/mask-creation.jpg" alt="Interface" width="350"/>
-</p>
-
-*   **📜 Detailed History & Cost Tracking:**
-    *   View a comprehensive history of all your image generations and edits.
-    *   See the parameters used for each request.
-    *   Get detailed API token usage and estimated cost breakdowns (`$USD`) for each operation. (hint: click the `$` amount on the image)
-    *   View the full prompt used for each history item.
-    *   View total historical API cost.
-    *   Delete items from history
-
-<p align="center">
-  <img src="./readme-images/history.jpg" alt="Interface" width="1306"/>
-</p>
-
-<p align="center">
-  <img src="./readme-images/cost-breakdown.jpg" alt="Interface" width="350"/>
-</p>
-
-*   **🖼️ Flexible Image Output View:** View generated image batches as a grid or select individual images for a closer look.
-*   **🚀 Send to Edit:** Quickly send any generated or history image directly to the editing form.
-*   **📋 Paste to Edit:** Paste images directly from your clipboard into the Edit mode's source image area.
-*   **💾 Storage:** Supports two modes via `NEXT_PUBLIC_IMAGE_STORAGE_MODE`:
-    *   **Filesystem (default):** Images saved to `./generated-images` on the server.
-    *   **IndexedDB:** Images saved directly in the browser's IndexedDB (ideal for serverless deployments).
-    *   Generation history metadata is always saved in the browser's local storage.
-
-## ▲ Deploy to Vercel
-
-🚨 *CAUTION: If you deploy from `main` or `master` branch, your Vercel deployment will be **publicly available** to anyone who has the URL. Deploying from other branches will require users to be logged into Vercel (on your team) to access the preview build.* 🚨
-
-You can deploy your own instance of this playground to Vercel with one click:
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/alasano/gpt-image-1-playground&env=OPENAI_API_KEY,NEXT_PUBLIC_IMAGE_STORAGE_MODE,APP_PASSWORD&envDescription=OpenAI%20API%20Key%20is%20required.%20Set%20storage%20mode%20to%20indexeddb%20for%20Vercel%20deployments.&project-name=gpt-image-playground&repository-name=gpt-image-playground)
-
-You will be prompted to enter your `OPENAI_API_KEY` and `APP_PASSWORD` during the deployment setup. For Vercel deployments, it's required to set `NEXT_PUBLIC_IMAGE_STORAGE_MODE` to `indexeddb`. 
-
-Note: If `NEXT_PUBLIC_IMAGE_STORAGE_MODE` is not set, the application will automatically detect if it's running on Vercel (using the `VERCEL` or `NEXT_PUBLIC_VERCEL_ENV` environment variables) and default to `indexeddb` mode in that case. Otherwise (e.g., running locally), it defaults to `fs` mode. You can always explicitly set the variable to `fs` or `indexeddb` to override this automatic behavior.
-
-## 🚀 Getting Started [Local Deployment]
-
-Follow these steps to get the playground running locally.
-
-### Prerequisites
-
-*   [Node.js](https://nodejs.org/) (Version 22 or later required)
-*   [npm](https://www.npmjs.com/), [yarn](https://yarnpkg.com/), [pnpm](https://pnpm.io/), or [bun](https://bun.sh/)
-
-### 1. Set Up API Key 🟢
-
-You need an OpenAI API key to use this application. 
-
-⚠️ [Your OpenAI Organization needs to be verified to use GPT Image models](https://help.openai.com/en/articles/10910291-api-organization-verification)
-
-1.  If you don't have a `.env.local` file, create one.
-2.  Add your OpenAI API key to the `.env.local` file:
-
-    ```dotenv
-    OPENAI_API_KEY=your_openai_api_key_here
-    ```
-
-    **Important:** Keep your API key secret. The `.env.local` file is included in `.gitignore` by default to prevent accidental commits.
-
----
-
-#### 🟡 (Optional) IndexedDB Mode (for serverless hosts) [e.g. Vercel]
-
-For environments where the filesystem is read-only or ephemeral (like Vercel serverless functions), you can configure the application to store generated images directly in the browser's IndexedDB using Dexie.js.
-
-Set the following environment variable in your `.env.local` file or directly in your hosting provider's UI (like Vercel):
-
-```dotenv
-NEXT_PUBLIC_IMAGE_STORAGE_MODE=indexeddb
-```
-
-When this variable is set to `indexeddb`:
-*   The server API (`/api/images`) will return the image data as base64 (`b64_json`) instead of saving it to disk.
-*   The client-side application will decode the base64 data and store the image blob in IndexedDB.
-*   Images will be served directly from the browser's storage using Blob URLs.
-
-If this variable is **not set** or has any other value, the application defaults to the standard behavior of saving images to the `./generated-images` directory on the server's filesystem.
-
-**Note:** If `NEXT_PUBLIC_IMAGE_STORAGE_MODE` is not set, the application will automatically detect if it's running on Vercel (using the `VERCEL` or `NEXT_PUBLIC_VERCEL_ENV` environment variables) and default to `indexeddb` mode in that case. Otherwise (e.g., running locally), it defaults to `fs` mode. You can always explicitly set the variable to `fs` or `indexeddb` to override this automatic behavior.
-
-#### API endpoint in this local edition
-
-This edition always uses `https://api.openai.com/v1`. The upstream `OPENAI_API_BASE_URL` override is intentionally ignored. Use the page's API settings to save an official OpenAI key locally; see the Chinese setup guide above for persistence and environment fallback.
-
----
-
-
-#### 🟡 (Optional) Enable Password Validation
-```dotenv
-APP_PASSWORD=your_password_here
-```
-When `APP_PASSWORD` is set, the frontend will prompt you for a password to authenticate requests.
-<p align="center">
-  <img src="./readme-images/password-dialog.jpg" alt="Password Dialog" width="460"/>
-</p>
-
----
-
-### 2. Install Dependencies 🟢
-
-Navigate to the project directory in your terminal and install the necessary packages:
-
-```bash
-npm install
-# or
-# yarn install
-# or
-# pnpm install
-# or
-# bun install
-```
-
-### 3. Run the Development Server 🟢
-
-Start the Next.js development server:
-
-```bash
+```powershell
+npm ci
 npm run dev
-# or
-# yarn dev
-# or
-# pnpm dev
-# or
-# bun dev
 ```
 
-### 4. Open the Playground 🟢
+打开终端显示的 `http://127.0.0.1:3000`。在右上角 **API 设置** 中保存自己的 OpenAI API Key，下一次请求即生效。默认只监听本机回环地址。详细说明见 [本地使用说明](docs/local-setup.md)。
 
-Open [http://localhost:3000](http://localhost:3000) in your web browser. You should now be able to use the GPT Image Playground!
+## 可以做什么
 
-## 🤝 Contributing
+- 文生图与最多 16 张参考图的图片编辑。支持选择、拖入、粘贴、切换主图，以及绘制或上传蒙版。
+- 直接调整模型、尺寸、画质和张数。在“更多参数”中设置背景、格式、压缩质量和实时预览。在描述框内按 Ctrl / ⌘ + Enter 提交。
+- 多图网格先显示缩略图，点开单张查看原图。支持滚轮或双指缩放、双击切换适应与 100% 原始比例、拖动平移。下载与继续编辑都使用原图。
+- 生成期间可停止本次请求，保留已经收到的完整图片和当前草稿；服务器仍会等待上游任务与保存操作结束后释放任务锁。
+- 在当前浏览器保存历史记录与估算费用；同一来源的多个标签页通过 IndexedDB 逐条事务更新记录。
+- 自动保存两种模式的草稿、参考图与蒙版，刷新后恢复；历史支持搜索、收藏、分页和一键复用参数。
+- 在“创作记录 → 备份与存储”分批导出原图与参数，校验后导入当前浏览器；查看存储占用并申请持久存储。
+- 在页面保存、替换或移除 API Key；未配置时主按钮直接打开设置，保存后手动开始生成。切换主题不会清空当前创作内容。
+- 桌面大画布与最近创作缩略条；手机按创作、画布、记录切换。蒙版支持逐笔撤销/重做、缩放和平移，编辑完成后可按住对比提交时的原图。
 
-Contributions are welcome! Issues and feature requests, not as much welcome but I'll think about it.
+当前模型列表为 `gpt-image-2.5-flare`、`gpt-image-2.5-sunburst` 和 `gpt-image-2`。费用基于返回用量及代码内费率估算，以官方账单为准。
 
-## 📄 License
+## 数据与访问范围
 
-MIT
+API Key 明文保存在运行工作台主机的 `.local/openai-config.json`；也支持 `.env.local` 的 `OPENAI_API_KEY` 作为回退。固定使用 OpenAI 官方 API 地址。密钥文件和生成图片均被 Git 忽略。
+
+默认原图保存在主机的 `generated-images/`，历史索引保存在当前浏览器的 IndexedDB。可设置 `NEXT_PUBLIC_IMAGE_STORAGE_MODE=indexeddb` 将图片也保存在浏览器。页面以服务器报告的存储模式为准，每张图片保留自己的存储位置；切换模式不会搬移旧图片。**生产环境更改存储模式后需要重新构建并重启**。旧版 localStorage 历史会在首次打开时迁移；迁移成功前保留旧数据。
+
+这是单人工作台。`APP_PASSWORD` 是操作口令，不是团队账户系统。网络部署使用配套 Caddy 整站登录入口；不要直接公开 Next.js 端口。参考 [IPv6 部署说明](docs/deploy-ipv6.md)。本仓库不提供经过验证的 Vercel 部署方案。
+
+多图请求中缺图或部分图片的 Base64 编码异常时，工作台保留其余完成图并提示核对用量，不会自动重试。生成或保存期间主动回看其他作品时，新结果会加入最近创作，画布保留当前选择。
+
+磁盘写入失败时，该张完成图会回退到浏览器保存并显示提示。浏览器存储或历史写入失败时，页面保留下载和“重试保存”入口，切换作品后仍可下载未保存的原图。请在刷新或关闭前先下载。原图丢失时保留历史参数，并明确提示无法读取。
+
+同一浏览器、同一站点内的多条记录可以共用原图。删除其中一条时，只要其他记录还需要该图，工作台就会保留原图。共用主机时，删除磁盘原图前还需核对其他浏览器和设备的使用情况。
+
+## 开发与验证
+
+```powershell
+npm run check
+npx playwright install chromium
+npm run test:e2e
+```
+
+`check` 包括格式检查、ESLint、类型检查、单元测试和生产构建。浏览器回归使用模拟响应，不依赖真实 API Key；CI 执行相同检查。提交前可运行 `npm run format` 统一格式。测试详情与工具链约束见 [本地使用说明](docs/local-setup.md)。
+
+生产启动：
+
+```powershell
+npm run build
+npm start
+```
+
+Linux amd64 离线发布包可由 `bash scripts/package-ipv6.sh` 生成；`--dry-run` 只检查输入并显示构建计划，不调用 Docker。
+
+## 项目说明
+
+- [架构与数据流](docs/architecture.md)
+- [开发记录](docs/dev-log.md)
+- [待办与边界](docs/todo.md)
+- [视觉约定](docs/ui-design.md)
+
+基于 [GPT Image Playground](https://github.com/alasano/gpt-image-1-playground) 开发，保留原作者版权及 [MIT 许可](LICENSE)。

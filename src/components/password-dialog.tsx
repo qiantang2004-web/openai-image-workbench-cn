@@ -31,6 +31,7 @@ export function PasswordDialog({
     const inputRef = React.useRef<HTMLInputElement>(null);
 
     const handleSave = () => {
+        if (!currentPassword.trim()) return;
         inputRef.current?.blur();
         onSave(currentPassword);
         setCurrentPassword('');
@@ -46,37 +47,51 @@ export function PasswordDialog({
 
     return (
         <Dialog open={isOpen} onOpenChange={handleDialogClose}>
-            <DialogContent className='rounded-2xl border-border bg-card text-foreground sm:max-w-[425px]'>
+            <DialogContent className='border-border bg-card text-foreground rounded-2xl sm:max-w-[425px]'>
                 <DialogHeader>
                     <DialogTitle className='text-foreground'>{title}</DialogTitle>
-                    {description && <DialogDescription className='text-[13px] leading-6 text-muted-foreground'>{description}</DialogDescription>}
+                    {description && (
+                        <DialogDescription className='text-muted-foreground text-[13px] leading-6'>
+                            {description}
+                        </DialogDescription>
+                    )}
                 </DialogHeader>
-                <div className='grid gap-4 py-4'>
-                    <div className='grid grid-cols-1 items-center gap-4'>
-                        <Input
-                            ref={inputRef}
-                            id='password-input'
-                            type='password'
-                            aria-label='访问密码'
-                            placeholder='输入访问密码'
-                            value={currentPassword}
-                            onChange={(e) => setCurrentPassword(e.target.value)}
-                            className='studio-input col-span-1 h-10 placeholder:text-muted-foreground'
-                            onKeyDown={(e) => {
-                                if (e.key === 'Enter' && currentPassword.trim()) {
-                                    e.preventDefault();
-                                    handleSave();
-                                }
-                            }}
-                        />
-                    </div>
+                <div className='grid gap-2'>
+                    <label htmlFor='password-input' className='text-sm font-medium'>
+                        访问密码
+                    </label>
+                    <Input
+                        ref={inputRef}
+                        id='password-input'
+                        type='password'
+                        autoComplete='current-password'
+                        aria-label='访问密码'
+                        placeholder='输入访问密码'
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        className='studio-input placeholder:text-muted-foreground col-span-1 h-10'
+                        onKeyDown={(e) => {
+                            if (
+                                e.key === 'Enter' &&
+                                !e.repeat &&
+                                !e.nativeEvent.isComposing &&
+                                currentPassword.trim()
+                            ) {
+                                e.preventDefault();
+                                handleSave();
+                            }
+                        }}
+                    />
                 </div>
                 <DialogFooter>
+                    <Button type='button' variant='outline' onClick={() => handleDialogClose(false)}>
+                        取消
+                    </Button>
                     <Button
                         type='button'
                         onClick={handleSave}
                         disabled={!currentPassword.trim()}
-                        className='studio-primary rounded-lg px-6'>
+                        className='studio-primary px-6'>
                         保存
                     </Button>
                 </DialogFooter>

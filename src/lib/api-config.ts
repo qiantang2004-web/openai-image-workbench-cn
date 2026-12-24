@@ -4,4 +4,5 @@ export type ApiConfigSource = 'local' | 'env' | 'none';
 export type ApiConfigStatus = {
     configured: boolean;
     source: ApiConfigSource;
+    storageMode?: 'fs' | 'indexeddb';
 };

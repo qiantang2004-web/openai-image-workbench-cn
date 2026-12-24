@@ -1,24 +1,58 @@
 'use client';
 
-import { ComposerFooter, ComposerModel, ComposerPrompt, ComposerRequestOptions } from '@/components/composer-controls';
+import {
+    ComposerFooter,
+    ComposerModel,
+    ComposerPrompt,
+    ComposerRequestOptions,
+    type ComposerStatusProps
+} from '@/components/composer-controls';
 import { ImageOptions } from '@/components/image-options';
-import { ModeToggle } from '@/components/mode-toggle';
+import { MaskCanvas } from '@/components/mask-canvas';
+import { ReferenceImages } from '@/components/reference-images';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
+import { CardContent } from '@/components/ui/card';
 import { Slider } from '@/components/ui/slider';
-import { type GptImageModel, type ImageBackground, type ImageModeration, type ImageOutputFormat, type ImageQuality } from '@/lib/models';
+import type { EditingComposerProps, MaskPoint } from '@/hooks/use-editing-composer';
+import {
+    clearMask,
+    commitMaskStroke,
+    createMaskHistory,
+    markMaskSaved,
+    maskPoints,
+    redoMask,
+    replaceMask,
+    undoMask,
+    type MaskHistory,
+    type MaskSnapshot
+} from '@/lib/mask-history';
+import { drawMaskPoints, renderMaskPreview } from '@/lib/mask-rendering';
+import {
+    type GptImageModel,
+    type ImageBackground,
+    type ImageModeration,
+    type ImageOutputFormat,
+    type ImageQuality
+} from '@/lib/models';
 import { validateCustomSize, type SizePreset } from '@/lib/size-utils';
-import { Upload, Eraser, Save, X, ScanEye, UploadCloud } from 'lucide-react';
+import { MAX_IMAGE_INPUT_DIMENSION, MAX_IMAGE_INPUT_PIXELS } from '@/lib/upload-limits';
+import { validateImageUploads } from '@/lib/upload-utils';
+import {
+    ArrowLeft,
+    Check,
+    ChevronDown,
+    Eraser,
+    Loader2,
+    Paintbrush,
+    Save,
+    ScanEye,
+    UploadCloud,
+    X
+} from 'lucide-react';
 import Image from 'next/image';
 import * as React from 'react';
-
-type DrawnPoint = {
-    x: number;
-    y: number;
-    size: number;
-};
+import { createPortal } from 'react-dom';
 
 export type EditingFormData = {
     prompt: string;
@@ -36,75 +70,42 @@ export type EditingFormData = {
     model: GptImageModel;
 };
 
-type EditingFormProps = {
-    onSubmit: (data: EditingFormData) => void;
-    isLoading: boolean;
-    currentMode: 'generate' | 'edit';
-    onModeChange: (mode: 'generate' | 'edit') => void;
-    isPasswordRequiredByBackend: boolean | null;
-    clientPasswordHash: string | null;
-    onOpenPasswordDialog: () => void;
-    editModel: EditingFormData['model'];
-    setEditModel: React.Dispatch<React.SetStateAction<EditingFormData['model']>>;
-    imageFiles: File[];
-    sourceImagePreviewUrls: string[];
-    setImageFiles: React.Dispatch<React.SetStateAction<File[]>>;
-    setSourceImagePreviewUrls: React.Dispatch<React.SetStateAction<string[]>>;
-    maxImages: number;
-    editPrompt: string;
-    setEditPrompt: React.Dispatch<React.SetStateAction<string>>;
-    editN: number[];
-    setEditN: React.Dispatch<React.SetStateAction<number[]>>;
-    editSize: EditingFormData['size'];
-    setEditSize: React.Dispatch<React.SetStateAction<EditingFormData['size']>>;
-    editCustomWidth: number;
-    setEditCustomWidth: React.Dispatch<React.SetStateAction<number>>;
-    editCustomHeight: number;
-    setEditCustomHeight: React.Dispatch<React.SetStateAction<number>>;
-    editQuality: EditingFormData['quality'];
-    setEditQuality: React.Dispatch<React.SetStateAction<EditingFormData['quality']>>;
-    editOutputFormat: EditingFormData['output_format'];
-    setEditOutputFormat: React.Dispatch<React.SetStateAction<EditingFormData['output_format']>>;
-    editCompression: number[];
-    setEditCompression: React.Dispatch<React.SetStateAction<number[]>>;
-    editBackground: EditingFormData['background'];
-    setEditBackground: React.Dispatch<React.SetStateAction<EditingFormData['background']>>;
-    editModeration: EditingFormData['moderation'];
-    setEditModeration: React.Dispatch<React.SetStateAction<EditingFormData['moderation']>>;
-    editBrushSize: number[];
-    setEditBrushSize: React.Dispatch<React.SetStateAction<number[]>>;
-    editShowMaskEditor: boolean;
-    setEditShowMaskEditor: React.Dispatch<React.SetStateAction<boolean>>;
-    editGeneratedMaskFile: File | null;
-    setEditGeneratedMaskFile: React.Dispatch<React.SetStateAction<File | null>>;
-    editIsMaskSaved: boolean;
-    setEditIsMaskSaved: React.Dispatch<React.SetStateAction<boolean>>;
-    editOriginalImageSize: { width: number; height: number } | null;
-    setEditOriginalImageSize: React.Dispatch<React.SetStateAction<{ width: number; height: number } | null>>;
-    editDrawnPoints: DrawnPoint[];
-    setEditDrawnPoints: React.Dispatch<React.SetStateAction<DrawnPoint[]>>;
-    editMaskPreviewUrl: string | null;
-    setEditMaskPreviewUrl: React.Dispatch<React.SetStateAction<string | null>>;
-    enableStreaming: boolean;
-    setEnableStreaming: React.Dispatch<React.SetStateAction<boolean>>;
-    partialImages: 1 | 2 | 3;
-    setPartialImages: React.Dispatch<React.SetStateAction<1 | 2 | 3>>;
-};
+type EditingFormProps = EditingComposerProps &
+    ComposerStatusProps & {
+        acceptPaste: boolean;
+        draftReady: boolean;
+        onSubmit: (data: EditingFormData) => void;
+        isLoading: boolean;
+        currentMode: 'generate' | 'edit';
+        isPasswordRequiredByBackend: boolean | null;
+        clientPasswordHash: string | null;
+        onOpenPasswordDialog: () => void;
+        maskEditorHost: HTMLElement | null;
+    };
 
 export function EditingForm({
     onSubmit,
     isLoading,
     currentMode,
-    onModeChange,
+    draftStatus,
     isPasswordRequiredByBackend,
     clientPasswordHash,
     onOpenPasswordDialog,
+    maskEditorHost,
+    busyLabel,
+    onCancel,
+    isCancelling,
+    configurationStatus,
+    onOpenSettings,
+    acceptPaste,
+    draftReady,
+    makePrimary,
     editModel,
     setEditModel,
     imageFiles,
     sourceImagePreviewUrls,
-    setImageFiles,
-    setSourceImagePreviewUrls,
+    addImages,
+    removeImage,
     maxImages,
     editPrompt,
     setEditPrompt,
@@ -130,6 +131,8 @@ export function EditingForm({
     setEditBrushSize,
     editShowMaskEditor,
     setEditShowMaskEditor,
+    editBaseMaskFile,
+    setEditBaseMaskFile,
     editGeneratedMaskFile,
     setEditGeneratedMaskFile,
     editIsMaskSaved,
@@ -145,7 +148,39 @@ export function EditingForm({
     partialImages,
     setPartialImages
 }: EditingFormProps) {
-    const [firstImagePreviewUrl, setFirstImagePreviewUrl] = React.useState<string | null>(null);
+    const firstImageFile = imageFiles[0];
+    const firstImagePreviewUrl = sourceImagePreviewUrls[0] ?? null;
+    const [uploadError, setUploadError] = React.useState<string | null>(null);
+    const [sourceError, setSourceError] = React.useState<string | null>(null);
+    const [isMaskPending, setIsMaskPending] = React.useState(false);
+    const maskTriggerRef = React.useRef<HTMLButtonElement>(null);
+    const maskFeedbackRef = React.useRef<HTMLDivElement>(null);
+    const [referenceErrors, setReferenceErrors] = React.useState<Record<string, string>>({});
+    const referenceError = sourceImagePreviewUrls
+        .slice(1)
+        .map((url) => referenceErrors[url])
+        .find(Boolean);
+    const feedback = sourceError || referenceError || uploadError;
+
+    React.useEffect(() => {
+        if (feedback && editShowMaskEditor && currentMode === 'edit')
+            maskFeedbackRef.current?.scrollIntoView({ block: 'nearest' });
+    }, [feedback, editShowMaskEditor, currentMode]);
+
+    const returnToPreview = () => {
+        setEditShowMaskEditor(false);
+        requestAnimationFrame(() => {
+            const trigger = maskTriggerRef.current;
+            if (trigger?.getClientRects().length) {
+                trigger.focus();
+            } else {
+                // On mobile the composer is hidden while the canvas tab is active.
+                maskEditorHost?.parentElement
+                    ?.querySelector<HTMLElement>('[aria-label="预览画布"]')
+                    ?.focus({ preventScroll: true });
+            }
+        });
+    };
 
     const showCompression = editOutputFormat === 'jpeg' || editOutputFormat === 'webp';
     const customSizeValidation =
@@ -161,117 +196,272 @@ export function EditingForm({
 
     const canvasRef = React.useRef<HTMLCanvasElement>(null);
     const visualFeedbackCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+    const baseMaskRef = React.useRef<HTMLImageElement | null>(null);
+    const baseCacheRef = React.useRef(new WeakMap<File, HTMLImageElement>());
+    const [baseMaskRevision, setBaseMaskRevision] = React.useState(0);
+    const [maskHistory, setMaskHistory] = React.useState(() =>
+        createMaskHistory(editBaseMaskFile, editDrawnPoints, editGeneratedMaskFile)
+    );
+    const historyRef = React.useRef(maskHistory);
+    const strokeRef = React.useRef<MaskPoint[]>([]);
     const isDrawing = React.useRef(false);
+    const strokeTimer = React.useRef<number | undefined>(undefined);
     const lastPos = React.useRef<{ x: number; y: number } | null>(null);
     const maskInputRef = React.useRef<HTMLInputElement>(null);
+    const firstImageRef = React.useRef(firstImageFile);
+    const dimensionsSourceRef = React.useRef<File | undefined>(undefined);
+    const knownDraftRef = React.useRef({
+        source: firstImageFile,
+        base: editBaseMaskFile,
+        points: editDrawnPoints,
+        mask: editGeneratedMaskFile
+    });
+    const maskTaskVersionRef = React.useRef(0);
+    const pendingMaskUrlRef = React.useRef<string | null>(null);
+    const imageFilesRef = React.useRef(imageFiles);
 
     React.useEffect(() => {
-        if (editOriginalImageSize) {
-            if (!visualFeedbackCanvasRef.current) {
-                visualFeedbackCanvasRef.current = document.createElement('canvas');
-            }
-            visualFeedbackCanvasRef.current.width = editOriginalImageSize.width;
-            visualFeedbackCanvasRef.current.height = editOriginalImageSize.height;
+        imageFilesRef.current = imageFiles;
+    }, [imageFiles]);
+
+    const cancelPendingMask = React.useCallback(() => {
+        window.clearTimeout(strokeTimer.current);
+        maskTaskVersionRef.current += 1;
+        if (pendingMaskUrlRef.current) {
+            URL.revokeObjectURL(pendingMaskUrlRef.current);
+            pendingMaskUrlRef.current = null;
         }
-    }, [editOriginalImageSize]);
+    }, []);
+    React.useEffect(() => () => cancelPendingMask(), [cancelPendingMask]);
 
+    const publishMask = React.useCallback(
+        (snapshot: MaskSnapshot) => {
+            const points = maskPoints(snapshot);
+            knownDraftRef.current = {
+                source: firstImageRef.current,
+                base: snapshot.base,
+                points,
+                mask: snapshot.savedFile
+            };
+            setEditBaseMaskFile(snapshot.base);
+            setEditDrawnPoints(points);
+            setEditGeneratedMaskFile(snapshot.savedFile);
+            setEditIsMaskSaved(!!snapshot.savedFile);
+            setEditMaskPreviewUrl(snapshot.savedFile ? URL.createObjectURL(snapshot.savedFile) : null);
+        },
+        [setEditBaseMaskFile, setEditDrawnPoints, setEditGeneratedMaskFile, setEditIsMaskSaved, setEditMaskPreviewUrl]
+    );
+
+    const applyHistory = React.useCallback(
+        (next: MaskHistory) => {
+            cancelPendingMask();
+            isDrawing.current = false;
+            strokeRef.current = [];
+            lastPos.current = null;
+            historyRef.current = next;
+            setMaskHistory(next);
+            baseMaskRef.current = next.present.base ? (baseCacheRef.current.get(next.present.base) ?? null) : null;
+            setBaseMaskRevision((revision) => revision + 1);
+            setIsMaskPending(false);
+            publishMask(next.present);
+        },
+        [cancelPendingMask, publishMask]
+    );
+
+    // External draft restoration is a new editing session. Internal publications keep their undo stack.
     React.useEffect(() => {
+        const previous = knownDraftRef.current;
+        if (
+            previous.source === firstImageFile &&
+            previous.base === editBaseMaskFile &&
+            previous.points === editDrawnPoints &&
+            previous.mask === editGeneratedMaskFile
+        )
+            return;
+        knownDraftRef.current = {
+            source: firstImageFile,
+            base: editBaseMaskFile,
+            points: editDrawnPoints,
+            mask: editGeneratedMaskFile
+        };
         let cancelled = false;
-
+        cancelPendingMask();
+        const base = editBaseMaskFile ?? (!editDrawnPoints.length ? editGeneratedMaskFile : null);
+        const next = createMaskHistory(base, editDrawnPoints, editGeneratedMaskFile);
+        historyRef.current = next;
+        isDrawing.current = false;
+        strokeRef.current = [];
         queueMicrotask(() => {
             if (cancelled) return;
-
-            setEditGeneratedMaskFile(null);
-            setEditIsMaskSaved(false);
-            setEditOriginalImageSize(null);
-            setFirstImagePreviewUrl(null);
-            setEditDrawnPoints([]);
-            setEditMaskPreviewUrl(null);
-
-            if (imageFiles.length > 0 && sourceImagePreviewUrls.length > 0) {
-                const img = new window.Image();
-                img.onload = () => {
-                    if (!cancelled) {
-                        setEditOriginalImageSize({ width: img.width, height: img.height });
-                    }
-                };
-                img.src = sourceImagePreviewUrls[0];
-                setFirstImagePreviewUrl(sourceImagePreviewUrls[0]);
-            } else {
-                setEditShowMaskEditor(false);
+            setMaskHistory(next);
+            setIsMaskPending(false);
+            if (base !== editBaseMaskFile) {
+                knownDraftRef.current.base = base;
+                setEditBaseMaskFile(base);
             }
         });
-
         return () => {
             cancelled = true;
         };
     }, [
-        imageFiles,
-        sourceImagePreviewUrls,
-        setEditGeneratedMaskFile,
-        setEditIsMaskSaved,
-        setEditOriginalImageSize,
-        setEditDrawnPoints,
-        setEditMaskPreviewUrl,
-        setEditShowMaskEditor
+        firstImageFile,
+        editBaseMaskFile,
+        editDrawnPoints,
+        editGeneratedMaskFile,
+        cancelPendingMask,
+        setEditBaseMaskFile
     ]);
 
     React.useEffect(() => {
-        const displayCtx = canvasRef.current?.getContext('2d');
-        const displayCanvas = canvasRef.current;
-        const feedbackCanvas = visualFeedbackCanvasRef.current;
-
-        if (!displayCtx || !displayCanvas || !feedbackCanvas || !editOriginalImageSize) return;
-
-        const feedbackCtx = feedbackCanvas.getContext('2d');
-        if (!feedbackCtx) return;
-
-        feedbackCtx.clearRect(0, 0, feedbackCanvas.width, feedbackCanvas.height);
-        feedbackCtx.fillStyle = 'red';
-        editDrawnPoints.forEach((point) => {
-            feedbackCtx.beginPath();
-            feedbackCtx.arc(point.x, point.y, point.size, 0, Math.PI * 2);
-            feedbackCtx.fill();
+        let cancelled = false;
+        firstImageRef.current = firstImageFile;
+        dimensionsSourceRef.current = undefined;
+        cancelPendingMask();
+        isDrawing.current = false;
+        strokeRef.current = [];
+        lastPos.current = null;
+        queueMicrotask(() => {
+            if (cancelled) return;
+            setEditOriginalImageSize(null);
+            setUploadError(null);
+            setSourceError(null);
+            if (!firstImageFile || !firstImagePreviewUrl) {
+                setEditShowMaskEditor(false);
+                return;
+            }
+            const img = new window.Image();
+            img.onload = () => {
+                if (cancelled) return;
+                const { naturalWidth: width, naturalHeight: height } = img;
+                if (
+                    width > MAX_IMAGE_INPUT_DIMENSION ||
+                    height > MAX_IMAGE_INPUT_DIMENSION ||
+                    width * height > MAX_IMAGE_INPUT_PIXELS
+                ) {
+                    setSourceError(`第一张参考图为 ${width}×${height}，超出尺寸限制。请缩小后重新添加。`);
+                    return;
+                }
+                dimensionsSourceRef.current = firstImageFile;
+                setEditOriginalImageSize({ width, height });
+            };
+            img.onerror = () => {
+                if (!cancelled) setSourceError('无法读取第一张参考图，请更换有效的 PNG、JPEG 或 WebP 图片。');
+            };
+            img.src = firstImagePreviewUrl;
         });
+        return () => {
+            cancelled = true;
+        };
+    }, [firstImageFile, firstImagePreviewUrl, cancelPendingMask, setEditOriginalImageSize, setEditShowMaskEditor]);
 
-        displayCtx.clearRect(0, 0, displayCanvas.width, displayCanvas.height);
-        displayCtx.save();
-        displayCtx.globalAlpha = 0.5;
-        displayCtx.drawImage(feedbackCanvas, 0, 0, displayCanvas.width, displayCanvas.height);
-        displayCtx.restore();
-    }, [editDrawnPoints, editOriginalImageSize]);
+    React.useEffect(() => {
+        let cancelled = false;
+        baseMaskRef.current = null;
+        const cached = editBaseMaskFile ? baseCacheRef.current.get(editBaseMaskFile) : undefined;
+        if (!editBaseMaskFile || cached) {
+            baseMaskRef.current = cached ?? null;
+            queueMicrotask(() => {
+                if (!cancelled) setBaseMaskRevision((revision) => revision + 1);
+            });
+            return () => {
+                cancelled = true;
+            };
+        }
+        if (!editOriginalImageSize || dimensionsSourceRef.current !== firstImageFile) return;
+        const url = URL.createObjectURL(editBaseMaskFile);
+        const img = new window.Image();
+        queueMicrotask(() => {
+            if (!cancelled) setIsMaskPending(true);
+        });
+        img.onload = () => {
+            if (cancelled) return;
+            URL.revokeObjectURL(url);
+            setIsMaskPending(false);
+            if (img.width !== editOriginalImageSize.width || img.height !== editOriginalImageSize.height) {
+                setUploadError('恢复的蒙版尺寸与参考图不一致，请重新上传蒙版或清空。');
+                return;
+            }
+            baseCacheRef.current.set(editBaseMaskFile, img);
+            baseMaskRef.current = img;
+            setBaseMaskRevision((revision) => revision + 1);
+        };
+        img.onerror = () => {
+            URL.revokeObjectURL(url);
+            if (!cancelled) {
+                setIsMaskPending(false);
+                setUploadError('无法读取恢复的蒙版，请重新上传或清空。');
+            }
+        };
+        img.src = url;
+        return () => {
+            cancelled = true;
+            URL.revokeObjectURL(url);
+        };
+    }, [editBaseMaskFile, editOriginalImageSize, firstImageFile]);
 
-    const getMousePos = (e: React.MouseEvent | React.TouchEvent) => {
+    React.useLayoutEffect(() => {
+        const displayCanvas = canvasRef.current;
+        if (!displayCanvas || !editOriginalImageSize) {
+            visualFeedbackCanvasRef.current = null;
+            return;
+        }
+        if (isDrawing.current) return;
+        const buffer = (visualFeedbackCanvasRef.current ??= document.createElement('canvas'));
+        if (buffer.width !== displayCanvas.width) buffer.width = displayCanvas.width;
+        if (buffer.height !== displayCanvas.height) buffer.height = displayCanvas.height;
+        renderMaskPreview(displayCanvas, buffer, editDrawnPoints, baseMaskRef.current);
+    }, [editDrawnPoints, editOriginalImageSize, editShowMaskEditor, baseMaskRevision, maskEditorHost, currentMode]);
+
+    const getMousePos = (e: React.PointerEvent<HTMLCanvasElement>) => {
         const canvas = canvasRef.current;
         if (!canvas) return null;
         const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
         const scaleX = canvas.width / rect.width;
         const scaleY = canvas.height / rect.height;
-        const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
-        const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
         return {
-            x: (clientX - rect.left) * scaleX,
-            y: (clientY - rect.top) * scaleY
+            x: (e.clientX - rect.left) * scaleX,
+            y: (e.clientY - rect.top) * scaleY
         };
     };
 
-    const addPoint = (x: number, y: number) => {
-        setEditDrawnPoints((prevPoints) => [...prevPoints, { x, y, size: editBrushSize[0] }]);
-        setEditIsMaskSaved(false);
-        setEditMaskPreviewUrl(null);
+    const publishStroke = () => {
+        if (!isDrawing.current) return;
+        publishMask({
+            ...historyRef.current.present,
+            strokes: [...historyRef.current.present.strokes, strokeRef.current],
+            savedFile: null
+        });
     };
 
-    const startDrawing = (e: React.MouseEvent | React.TouchEvent) => {
+    const addPoints = (points: MaskPoint[]) => {
+        const first = strokeRef.current.length === 0;
+        for (const point of points) strokeRef.current.push(point);
+        const display = canvasRef.current;
+        const buffer = visualFeedbackCanvasRef.current;
+        if (display && buffer) renderMaskPreview(display, buffer, points);
+        // Invalidate the previous saved mask immediately, then publish only on
+        // pause or release. Pointer moves do not rebuild the whole composer.
+        window.clearTimeout(strokeTimer.current);
+        if (first) publishStroke();
+        else strokeTimer.current = window.setTimeout(publishStroke, 120);
+    };
+
+    const startDrawing = (e: React.PointerEvent<HTMLCanvasElement>) => {
+        if (isLoading || isMaskPending || !e.isPrimary || e.button !== 0) return;
         e.preventDefault();
-        isDrawing.current = true;
         const currentPos = getMousePos(e);
         if (!currentPos) return;
+        cancelPendingMask();
+        isDrawing.current = true;
+        strokeRef.current = [];
+        e.currentTarget.setPointerCapture(e.pointerId);
         lastPos.current = currentPos;
-        addPoint(currentPos.x, currentPos.y);
+        addPoints([{ ...currentPos, size: editBrushSize[0] }]);
     };
 
-    const drawLine = (e: React.MouseEvent | React.TouchEvent) => {
-        if (!isDrawing.current) return;
+    const drawLine = (e: React.PointerEvent<HTMLCanvasElement>) => {
+        if (isLoading || !e.isPrimary || !isDrawing.current) return;
         e.preventDefault();
         const currentPos = getMousePos(e);
         if (!currentPos || !lastPos.current) return;
@@ -280,170 +470,167 @@ export function EditingForm({
         const angle = Math.atan2(currentPos.y - lastPos.current.y, currentPos.x - lastPos.current.x);
         const step = Math.max(1, editBrushSize[0] / 4);
 
+        const points: MaskPoint[] = [];
         for (let i = step; i < dist; i += step) {
             const x = lastPos.current.x + Math.cos(angle) * i;
             const y = lastPos.current.y + Math.sin(angle) * i;
-            addPoint(x, y);
+            points.push({ x, y, size: editBrushSize[0] });
         }
-        addPoint(currentPos.x, currentPos.y);
+        points.push({ ...currentPos, size: editBrushSize[0] });
+        addPoints(points);
 
         lastPos.current = currentPos;
     };
 
-    const drawMaskStroke = (ctx: CanvasRenderingContext2D, x: number, y: number, size: number) => {
-        ctx.fillStyle = 'black';
-        ctx.beginPath();
-        ctx.arc(x, y, size, 0, Math.PI * 2);
-        ctx.fill();
-    };
+    const stopDrawing = React.useCallback(() => {
+        if (!isDrawing.current) return;
+        const next = commitMaskStroke(historyRef.current, strokeRef.current);
+        applyHistory(next);
+    }, [applyHistory]);
 
-    const stopDrawing = () => {
-        isDrawing.current = false;
-        lastPos.current = null;
-    };
+    React.useEffect(() => {
+        if (!editShowMaskEditor || currentMode !== 'edit') {
+            queueMicrotask(stopDrawing);
+            return;
+        }
+        window.addEventListener('blur', stopDrawing);
+        return () => window.removeEventListener('blur', stopDrawing);
+    }, [currentMode, editShowMaskEditor, stopDrawing]);
 
     const handleClearMask = () => {
-        setEditDrawnPoints([]);
-        setEditGeneratedMaskFile(null);
-        setEditIsMaskSaved(false);
-        setEditMaskPreviewUrl(null);
+        setUploadError(null);
+        applyHistory(clearMask(historyRef.current));
+    };
+    const handleUndo = () => {
+        if (!isLoading && !isMaskPending) {
+            const current = isDrawing.current
+                ? commitMaskStroke(historyRef.current, strokeRef.current)
+                : historyRef.current;
+            applyHistory(undoMask(current));
+        }
+    };
+    const handleRedo = () => {
+        if (!isLoading && !isMaskPending) applyHistory(redoMask(historyRef.current));
     };
 
     const generateAndSaveMask = () => {
-        if (!editOriginalImageSize || editDrawnPoints.length === 0) {
+        if (isDrawing.current || isMaskPending || isLoading) return;
+        cancelPendingMask();
+        setUploadError(null);
+        if (!editOriginalImageSize || (!editBaseMaskFile && editDrawnPoints.length === 0)) {
+            setIsMaskPending(false);
             setEditGeneratedMaskFile(null);
             setEditIsMaskSaved(false);
             setEditMaskPreviewUrl(null);
             return;
         }
+        if (editBaseMaskFile && !baseMaskRef.current) {
+            setUploadError('蒙版尚未载入，请重新上传或清空。');
+            return;
+        }
+        const version = maskTaskVersionRef.current;
+        const sourceFile = firstImageFile;
+        setIsMaskPending(true);
 
         const offscreenCanvas = document.createElement('canvas');
         offscreenCanvas.width = editOriginalImageSize.width;
         offscreenCanvas.height = editOriginalImageSize.height;
         const offscreenCtx = offscreenCanvas.getContext('2d');
 
-        if (!offscreenCtx) return;
+        if (!offscreenCtx) {
+            setIsMaskPending(false);
+            setUploadError('无法创建蒙版，请刷新后重试，或上传 PNG 蒙版。');
+            return;
+        }
 
-        offscreenCtx.fillStyle = '#000000';
-        offscreenCtx.fillRect(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+        if (baseMaskRef.current) {
+            offscreenCtx.drawImage(baseMaskRef.current, 0, 0);
+        } else {
+            offscreenCtx.fillStyle = '#000000';
+            offscreenCtx.fillRect(0, 0, offscreenCanvas.width, offscreenCanvas.height);
+        }
         offscreenCtx.globalCompositeOperation = 'destination-out';
-        editDrawnPoints.forEach((point) => {
-            drawMaskStroke(offscreenCtx, point.x, point.y, point.size);
-        });
+        drawMaskPoints(offscreenCtx, editDrawnPoints);
 
         try {
-            const dataUrl = offscreenCanvas.toDataURL('image/png');
-            setEditMaskPreviewUrl(dataUrl);
-        } catch (e) {
-            console.error('Error generating mask preview data URL:', e);
-            setEditMaskPreviewUrl(null);
-        }
-
-        offscreenCanvas.toBlob((blob) => {
-            if (blob) {
-                const maskFile = new File([blob], 'generated-mask.png', { type: 'image/png' });
-                setEditGeneratedMaskFile(maskFile);
-                setEditIsMaskSaved(true);
-            } else {
-                console.error('Failed to generate mask blob.');
-                setEditIsMaskSaved(false);
-                setEditMaskPreviewUrl(null);
-            }
-        }, 'image/png');
-    };
-
-    const handleImageFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        if (event.target.files) {
-            const newFiles = Array.from(event.target.files);
-            const totalFiles = imageFiles.length + newFiles.length;
-
-            if (totalFiles > maxImages) {
-                alert(`最多只能选择 ${maxImages} 张图片。`);
-                const allowedNewFiles = newFiles.slice(0, maxImages - imageFiles.length);
-                if (allowedNewFiles.length === 0) {
-                    event.target.value = '';
-                    return;
+            offscreenCanvas.toBlob((blob) => {
+                if (version !== maskTaskVersionRef.current || sourceFile !== firstImageRef.current) return;
+                setIsMaskPending(false);
+                if (blob) {
+                    const maskFile = new File([blob], 'generated-mask.png', { type: 'image/png' });
+                    const validationError = validateImageUploads(imageFilesRef.current, maskFile, maxImages);
+                    if (validationError) {
+                        setUploadError(validationError);
+                        return;
+                    }
+                    applyHistory(markMaskSaved(historyRef.current, maskFile));
+                } else {
+                    setUploadError('蒙版生成失败，请重新保存或上传 PNG 蒙版。');
+                    setEditIsMaskSaved(false);
+                    setEditMaskPreviewUrl(null);
                 }
-                newFiles.splice(allowedNewFiles.length);
-            }
-
-            setImageFiles((prevFiles) => [...prevFiles, ...newFiles]);
-
-            const newFilePromises = newFiles.map((file) => {
-                return new Promise<string>((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onloadend = () => resolve(reader.result as string);
-                    reader.onerror = reject;
-                    reader.readAsDataURL(file);
-                });
-            });
-
-            Promise.all(newFilePromises)
-                .then((newUrls) => {
-                    setSourceImagePreviewUrls((prevUrls) => [...prevUrls, ...newUrls]);
-                })
-                .catch((error) => {
-                    console.error('Error reading new image files:', error);
-                });
-
-            event.target.value = '';
+            }, 'image/png');
+        } catch {
+            setIsMaskPending(false);
+            setUploadError('蒙版生成失败，请重新保存或上传 PNG 蒙版。');
         }
-    };
-
-    const handleRemoveImage = (indexToRemove: number) => {
-        setImageFiles((prevFiles) => prevFiles.filter((_, index) => index !== indexToRemove));
-        setSourceImagePreviewUrls((prevUrls) => prevUrls.filter((_, index) => index !== indexToRemove));
     };
 
     const handleMaskFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
-        if (!file || !editOriginalImageSize) {
-            event.target.value = '';
+        event.target.value = '';
+        if (isLoading || !file || !editOriginalImageSize) return;
+        const validationError = validateImageUploads(imageFiles, file, maxImages);
+        if (validationError) {
+            setUploadError(validationError);
             return;
         }
 
-        if (file.type !== 'image/png') {
-            alert('蒙版文件格式不正确，请上传 PNG 图片。');
-            event.target.value = '';
-            return;
-        }
-
-        const reader = new FileReader();
+        cancelPendingMask();
+        const version = maskTaskVersionRef.current;
+        const sourceFile = firstImageFile;
+        setIsMaskPending(true);
+        setUploadError(null);
         const img = new window.Image();
         const objectUrl = URL.createObjectURL(file);
+        pendingMaskUrlRef.current = objectUrl;
+        const releaseUrl = () => {
+            URL.revokeObjectURL(objectUrl);
+            if (pendingMaskUrlRef.current === objectUrl) pendingMaskUrlRef.current = null;
+        };
+        const isCurrent = () => version === maskTaskVersionRef.current && sourceFile === firstImageRef.current;
 
         img.onload = () => {
+            if (!isCurrent()) {
+                releaseUrl();
+                return;
+            }
+            setIsMaskPending(false);
             if (img.width !== editOriginalImageSize.width || img.height !== editOriginalImageSize.height) {
-                alert(
+                setUploadError(
                     `蒙版尺寸（${img.width}×${img.height}）必须与原图尺寸（${editOriginalImageSize.width}×${editOriginalImageSize.height}）一致。`
                 );
-                URL.revokeObjectURL(objectUrl);
-                event.target.value = '';
+                releaseUrl();
+                return;
+            }
+            const currentValidationError = validateImageUploads(imageFilesRef.current, file, maxImages);
+            if (currentValidationError) {
+                setUploadError(currentValidationError);
+                releaseUrl();
                 return;
             }
 
-            setEditGeneratedMaskFile(file);
-            setEditIsMaskSaved(true);
-            setEditDrawnPoints([]);
-
-            reader.onloadend = () => {
-                setEditMaskPreviewUrl(reader.result as string);
-                URL.revokeObjectURL(objectUrl);
-            };
-            reader.onerror = () => {
-                console.error('Error reading mask file for preview.');
-                setEditMaskPreviewUrl(null);
-                URL.revokeObjectURL(objectUrl);
-            };
-            reader.readAsDataURL(file);
-
-            event.target.value = '';
+            baseCacheRef.current.set(file, img);
+            releaseUrl();
+            applyHistory(replaceMask(historyRef.current, file));
         };
 
         img.onerror = () => {
-            alert('无法读取上传的蒙版图片，请检查文件后重试。');
-            URL.revokeObjectURL(objectUrl);
-            event.target.value = '';
+            if (isCurrent()) {
+                setIsMaskPending(false);
+                setUploadError('无法读取上传的蒙版图片，请检查文件后重试。');
+            }
+            releaseUrl();
         };
 
         img.src = objectUrl;
@@ -451,12 +638,30 @@ export function EditingForm({
 
     const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
         event.preventDefault();
+        if (
+            isLoading ||
+            isMaskPending ||
+            referenceError ||
+            isDrawing.current ||
+            (imageFiles.length && !editOriginalImageSize)
+        )
+            return;
+        setUploadError(null);
         if (imageFiles.length === 0) {
-            alert('请至少选择一张需要编辑的图片。');
+            setUploadError('请至少选择一张需要编辑的图片。');
             return;
         }
-        if (editDrawnPoints.length > 0 && !editGeneratedMaskFile && !editIsMaskSaved) {
-            alert('请先保存已绘制的蒙版，再提交编辑。');
+        if ((editDrawnPoints.length > 0 || editBaseMaskFile) && !editIsMaskSaved) {
+            setUploadError('请先保存已绘制的蒙版，再提交编辑。');
+            return;
+        }
+        if (editBaseMaskFile && !baseMaskRef.current) {
+            setUploadError('蒙版尚未载入，请重新上传或清空。');
+            return;
+        }
+        const validationError = validateImageUploads(imageFiles, editGeneratedMaskFile, maxImages);
+        if (validationError) {
+            setUploadError(validationError);
             return;
         }
         if (customSizeInvalid) {
@@ -480,217 +685,95 @@ export function EditingForm({
         if (showCompression) {
             formData.output_compression = editCompression[0];
         }
+        setEditShowMaskEditor(false);
         onSubmit(formData);
     };
 
-    const displayFileNames = (files: File[]) => {
-        if (files.length === 0) return '尚未选择图片';
-        if (files.length === 1) return files[0].name;
-        return `已选择 ${files.length} 张图片`;
-    };
+    const hasMask = !!(editBaseMaskFile || editGeneratedMaskFile || editDrawnPoints.length);
+    const activeStroke =
+        editDrawnPoints.length > maskHistory.present.strokes.reduce((count, stroke) => count + stroke.length, 0);
 
     return (
-        <Card className='studio-panel flex h-full min-h-0 w-full flex-col gap-0 overflow-hidden rounded-2xl py-0'>
-            <CardHeader className='shrink-0 grid-rows-1 gap-0 px-4 pt-4 pb-3'>
-                <CardTitle className='sr-only'>参考图与编辑</CardTitle>
-                <ModeToggle currentMode={currentMode} onModeChange={onModeChange} />
-            </CardHeader>
-            <form onSubmit={handleSubmit} className='flex min-h-0 flex-1 flex-col'>
-                <CardContent className='flex min-h-0 flex-1 flex-col gap-3 px-4 pb-3 lg:overflow-y-auto'>
-                    <ComposerPrompt id='edit-prompt' mode='edit' value={editPrompt} onChange={setEditPrompt} disabled={isLoading} />
-                    <div className='flex flex-col gap-2'>
-                        <Label className='text-[13px] font-medium text-foreground'>参考图片（最多 {maxImages} 张）</Label>
-                        <Label
-                            htmlFor='image-files-input'
-                            className='flex min-h-20 w-full cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-surface-subtle px-3 py-2 text-sm transition-colors hover:bg-accent'>
-                            <span className='max-w-full truncate pr-2 text-muted-foreground'>{displayFileNames(imageFiles)}</span>
-                            <span className='flex shrink-0 items-center gap-1.5 rounded-md bg-muted px-3 py-1 text-xs font-medium text-secondary-foreground hover:bg-accent'>
-                                <Upload className='h-3 w-3' /> 选择图片
-                            </span>
-                        </Label>
-                        <Input
-                            id='image-files-input'
-                            type='file'
-                            accept='image/png, image/jpeg, image/webp'
-                            multiple
-                            onChange={handleImageFileChange}
-                            disabled={isLoading || imageFiles.length >= maxImages}
-                            className='sr-only'
+        <>
+            <form onSubmit={handleSubmit} className='studio-form' aria-label='参考图与编辑'>
+                <CardContent className='studio-form-scroll'>
+                    <ComposerPrompt
+                        draftStatus={draftStatus}
+                        id='edit-prompt'
+                        mode='edit'
+                        value={editPrompt}
+                        onChange={setEditPrompt}
+                        disabled={isLoading}
+                    />
+                    {draftReady ? (
+                        <ReferenceImages
+                            imageFiles={imageFiles}
+                            sourceImagePreviewUrls={sourceImagePreviewUrls}
+                            editOriginalImageSize={editOriginalImageSize}
+                            maxImages={maxImages}
+                            addImages={addImages}
+                            removeImage={removeImage}
+                            makePrimary={makePrimary}
+                            disabled={isLoading || isMaskPending || activeStroke}
+                            hasMask={hasMask}
+                            acceptPaste={currentMode === 'edit' && acceptPaste}
+                            onError={setUploadError}
+                            onInvalid={(url, error) =>
+                                setReferenceErrors((previous) => ({ ...previous, [url]: error }))
+                            }
                         />
-                        {sourceImagePreviewUrls.length > 0 && (
-                            <div className='flex gap-2 overflow-x-auto pt-2'>
-                                {sourceImagePreviewUrls.map((url, index) => (
-                                    <div key={url} className='relative shrink-0'>
-                                        <Image
-                                            src={url}
-                                            alt={`第 ${index + 1} 张参考图片预览`}
-                                            width={80}
-                                            height={80}
-                                            className='rounded border border-border object-cover'
-                                            unoptimized
-                                        />
-                                        <Button
-                                            type='button'
-                                            variant='destructive'
-                                            size='icon'
-                                            className='absolute top-0 right-0 h-5 w-5 translate-x-1/3 -translate-y-1/3 transform rounded-full bg-destructive p-0.5 text-destructive-foreground hover:bg-destructive/90'
-                                            onClick={() => handleRemoveImage(index)}
-                                            aria-label={`移除第 ${index + 1} 张图片`}>
-                                            <X className='h-3 w-3' />
-                                        </Button>
-                                    </div>
-                                ))}
+                    ) : (
+                        <div className='studio-field'>
+                            <span className='studio-field-name'>参考图片</span>
+                            <div className='studio-dropzone' aria-disabled='true'>
+                                草稿恢复完成后可添加参考图
                             </div>
-                        )}
-                    </div>
-
-                    <div className='flex flex-col gap-2'>
-                        <Label className='text-[13px] font-medium text-foreground'>蒙版</Label>
+                        </div>
+                    )}
+                    <div className='studio-mask-entry'>
                         <Button
+                            ref={maskTriggerRef}
                             type='button'
                             variant='outline'
                             size='sm'
-                            onClick={() => setEditShowMaskEditor(!editShowMaskEditor)}
+                            onClick={() => (editShowMaskEditor ? returnToPreview() : setEditShowMaskEditor(true))}
                             disabled={isLoading || !editOriginalImageSize}
-                            className='w-full justify-start border-border px-3 text-secondary-foreground hover:bg-accent hover:text-foreground'>
+                            title={editOriginalImageSize ? '在第一张参考图上绘制或上传蒙版' : '请先添加有效的参考图'}
+                            className='w-full justify-start'>
+                            <ScanEye />
                             {editShowMaskEditor
                                 ? '关闭蒙版编辑器'
                                 : editGeneratedMaskFile
                                   ? '编辑已保存的蒙版'
                                   : '创建蒙版'}
-                            {editIsMaskSaved && !editShowMaskEditor && (
-                                <span className='ml-auto text-xs text-foreground'>（已保存）</span>
+                            {hasMask && (
+                                <span
+                                    aria-hidden='true'
+                                    className={
+                                        editIsMaskSaved
+                                            ? 'text-success ml-auto text-xs'
+                                            : 'text-warning ml-auto text-xs'
+                                    }>
+                                    {editIsMaskSaved ? '已保存' : '未保存'}
+                                </span>
                             )}
-                            <ScanEye className='mt-0.5' />
                         </Button>
-
-                        {editShowMaskEditor && firstImagePreviewUrl && editOriginalImageSize && (
-                            <div className='flex flex-col gap-3 rounded-lg border border-border bg-surface-subtle p-3'>
-                                <p className='text-xs text-muted-foreground'>
-                                    在下方图片上涂抹需要修改的区域，涂抹部分会在蒙版中变为透明。
-                                </p>
-                                <div
-                                    className='relative mx-auto w-full overflow-hidden rounded border border-border'
-                                    style={{
-                                        maxWidth: `min(100%, ${editOriginalImageSize.width}px)`,
-                                        aspectRatio: `${editOriginalImageSize.width} / ${editOriginalImageSize.height}`
-                                    }}>
-                                    <Image
-                                        src={firstImagePreviewUrl}
-                                        alt='用于绘制蒙版的原图'
-                                        width={editOriginalImageSize.width}
-                                        height={editOriginalImageSize.height}
-                                        className='block h-auto w-full'
-                                        unoptimized
-                                    />
-                                    <canvas
-                                        ref={canvasRef}
-                                        aria-label='涂抹需要编辑的区域，也可使用下方按钮上传蒙版'
-                                        width={editOriginalImageSize.width}
-                                        height={editOriginalImageSize.height}
-                                        className='absolute top-0 left-0 h-full w-full cursor-crosshair'
-                                        onMouseDown={startDrawing}
-                                        onMouseMove={drawLine}
-                                        onMouseUp={stopDrawing}
-                                        onMouseLeave={stopDrawing}
-                                        onTouchStart={startDrawing}
-                                        onTouchMove={drawLine}
-                                        onTouchEnd={stopDrawing}
-                                    />
-                                </div>
-                                <div className='grid grid-cols-1 gap-4 pt-2'>
-                                    <div className='flex flex-col gap-2'>
-                                        <Label htmlFor='brush-size-slider' className='text-sm text-foreground'>
-                                            画笔大小：{editBrushSize[0]} 像素
-                                        </Label>
-                                        <Slider
-                                            id='brush-size-slider'
-                                            min={5}
-                                            max={100}
-                                            step={1}
-                                            value={editBrushSize}
-                                            onValueChange={setEditBrushSize}
-                                            disabled={isLoading}
-                                            className='mt-1'
-                                        />
-                                    </div>
-                                </div>
-                                <div className='flex flex-wrap items-center justify-between gap-2 pt-3'>
-                                    <Button
-                                        type='button'
-                                        variant='outline'
-                                        size='sm'
-                                        onClick={() => maskInputRef.current?.click()}
-                                        disabled={isLoading || !editOriginalImageSize}
-                                        className='mr-auto border-border text-secondary-foreground hover:bg-accent hover:text-foreground'>
-                                        <UploadCloud className='mr-1.5 h-4 w-4' /> 上传蒙版
-                                    </Button>
-                                    <Input
-                                        ref={maskInputRef}
-                                        id='mask-file-input'
-                                        aria-label='上传 PNG 蒙版'
-                                        type='file'
-                                        accept='image/png'
-                                        onChange={handleMaskFileChange}
-                                        className='hidden'
-                                    />
-                                    <div className='flex gap-2'>
-                                        <Button
-                                            type='button'
-                                            variant='outline'
-                                            size='sm'
-                                            onClick={handleClearMask}
-                                            disabled={isLoading}
-                                            className='border-border text-secondary-foreground hover:bg-accent hover:text-foreground'>
-                                            <Eraser className='mr-1.5 h-4 w-4' /> 清空
-                                        </Button>
-                                        <Button
-                                            type='button'
-                                            variant='default'
-                                            size='sm'
-                                            onClick={generateAndSaveMask}
-                                            disabled={isLoading || editDrawnPoints.length === 0}
-                                            className='studio-primary disabled:opacity-50'>
-                                            <Save className='mr-1.5 h-4 w-4' /> 保存蒙版
-                                        </Button>
-                                    </div>
-                                </div>
-                                {editMaskPreviewUrl && (
-                                    <div className='mt-3 border-t border-border pt-3 text-center'>
-                                        <Label className='mb-1.5 block text-sm text-foreground'>
-                                            蒙版预览：
-                                        </Label>
-                                        <div className='studio-transparency inline-block rounded border border-border p-1'>
-                                            <Image
-                                                src={editMaskPreviewUrl}
-                                                alt='已生成的蒙版预览'
-                                                width={editOriginalImageSize?.width || 134}
-                                                height={editOriginalImageSize?.height || 134}
-                                                className='block max-w-full'
-                                                style={{ width: 'auto', height: '134px' }}
-                                                unoptimized
-                                            />
-                                        </div>
-                                    </div>
-                                )}
-                                {editIsMaskSaved && !editMaskPreviewUrl && (
-                                    <p className='pt-1 text-center text-xs text-warning'>
-                                        正在生成蒙版预览…
-                                    </p>
-                                )}
-                                {editIsMaskSaved && editMaskPreviewUrl && (
-                                    <p className='pt-1 text-center text-xs text-foreground'>蒙版已保存</p>
-                                )}
-                            </div>
-                        )}
-                        {!editShowMaskEditor && editGeneratedMaskFile && (
-                            <p className='pt-1 text-xs text-foreground'>已应用蒙版： {editGeneratedMaskFile.name}</p>
+                        {hasMask && !editIsMaskSaved && !editShowMaskEditor && (
+                            <p className='text-warning mt-2 text-xs' role='status'>
+                                笔画已保留，提交前需在画布保存蒙版。
+                            </p>
                         )}
                     </div>
-
-                    <ComposerModel id='edit-model-select' value={editModel} onChange={setEditModel} disabled={isLoading} />
+                    <ComposerModel
+                        id='edit-model-select'
+                        value={editModel}
+                        onChange={setEditModel}
+                        disabled={isLoading}
+                    />
                     <ImageOptions
                         idPrefix='edit'
+                        n={editN}
+                        setN={setEditN}
                         model={editModel}
                         disabled={isLoading}
                         size={editSize}
@@ -711,18 +794,222 @@ export function EditingForm({
                         moderation={editModeration}
                         setModeration={setEditModeration}
                         advancedContent={
-                            <ComposerRequestOptions idPrefix='edit' n={editN} setN={setEditN}
-                                enableStreaming={enableStreaming} setEnableStreaming={setEnableStreaming}
-                                partialImages={partialImages} setPartialImages={setPartialImages}
-                                disabled={isLoading} passwordRequired={isPasswordRequiredByBackend}
-                                hasPassword={!!clientPasswordHash} onOpenPassword={onOpenPasswordDialog} />
+                            <ComposerRequestOptions
+                                idPrefix='edit'
+                                n={editN}
+                                enableStreaming={enableStreaming}
+                                setEnableStreaming={setEnableStreaming}
+                                partialImages={partialImages}
+                                setPartialImages={setPartialImages}
+                                disabled={isLoading}
+                                passwordRequired={isPasswordRequiredByBackend}
+                                hasPassword={!!clientPasswordHash}
+                                onOpenPassword={onOpenPasswordDialog}
+                            />
                         }
                     />
                 </CardContent>
-                <ComposerFooter outputFormat={editOutputFormat} background={editBackground} count={editN[0]}
-                    mode='edit' isLoading={isLoading}
-                    disabled={isLoading || !editPrompt.trim() || imageFiles.length === 0 || customSizeInvalid} />
+                {feedback && !editShowMaskEditor && (
+                    <div className='studio-edit-feedback'>
+                        <Alert variant='destructive'>
+                            <AlertDescription>
+                                {feedback}
+                                {uploadError && !sourceError && !referenceError && (
+                                    <Button
+                                        type='button'
+                                        variant='ghost'
+                                        size='icon'
+                                        aria-label='关闭上传提示'
+                                        onClick={() => setUploadError(null)}>
+                                        <X />
+                                    </Button>
+                                )}
+                                {uploadError === '请先保存已绘制的蒙版，再提交编辑。' && (
+                                    <Button
+                                        type='button'
+                                        variant='ghost'
+                                        size='sm'
+                                        onClick={() => setEditShowMaskEditor(true)}>
+                                        打开蒙版保存
+                                    </Button>
+                                )}
+                            </AlertDescription>
+                        </Alert>
+                    </div>
+                )}
+                <ComposerFooter
+                    busyLabel={busyLabel}
+                    onCancel={onCancel}
+                    isCancelling={isCancelling}
+                    configurationStatus={configurationStatus}
+                    onOpenSettings={onOpenSettings}
+                    outputFormat={editOutputFormat}
+                    background={editBackground}
+                    count={editN[0]}
+                    mode='edit'
+                    isLoading={isLoading}
+                    disabledReason={
+                        referenceError
+                            ? '请移除无效的参考图'
+                            : isMaskPending
+                              ? '正在处理蒙版…'
+                              : activeStroke
+                                ? '请先完成当前笔画'
+                                : !imageFiles.length
+                                  ? '请添加至少一张参考图'
+                                  : !editOriginalImageSize
+                                    ? sourceError
+                                        ? '请更换无法读取的参考图'
+                                        : '正在读取参考图…'
+                                    : !editPrompt.trim()
+                                      ? '请填写编辑描述'
+                                      : customSizeInvalid
+                                        ? '请修正自定义尺寸'
+                                        : undefined
+                    }
+                />
             </form>
-        </Card>
+            {maskEditorHost &&
+                currentMode === 'edit' &&
+                editShowMaskEditor &&
+                firstImagePreviewUrl &&
+                editOriginalImageSize &&
+                createPortal(
+                    <div className='studio-mask-editor' aria-label='蒙版画布'>
+                        <div className='studio-mask-heading'>
+                            <div className='studio-mask-state'>
+                                <h2>蒙版编辑</h2>
+                                {isMaskPending ? (
+                                    <span role='status'>正在处理…</span>
+                                ) : editIsMaskSaved && editMaskPreviewUrl ? (
+                                    <details
+                                        className='studio-mask-saved'
+                                        onKeyDown={(event) => {
+                                            if (event.key === 'Escape') event.currentTarget.open = false;
+                                        }}
+                                        onBlur={(event) => {
+                                            if (!event.currentTarget.contains(event.relatedTarget))
+                                                event.currentTarget.open = false;
+                                        }}>
+                                        <summary className='studio-disclosure' title='查看导出的蒙版'>
+                                            <Check size={15} />
+                                            蒙版已保存
+                                            <ChevronDown size={14} />
+                                        </summary>
+                                        <div className='studio-mask-sample'>
+                                            <div className='studio-transparency'>
+                                                <Image
+                                                    src={editMaskPreviewUrl}
+                                                    alt='已生成的蒙版预览'
+                                                    width={editOriginalImageSize.width}
+                                                    height={editOriginalImageSize.height}
+                                                    loading='eager'
+                                                    className='max-h-44 w-auto object-contain'
+                                                    unoptimized
+                                                />
+                                            </div>
+                                            <small>透明区域为编辑范围</small>
+                                        </div>
+                                    </details>
+                                ) : hasMask ? (
+                                    <span className='text-warning' role='status'>
+                                        蒙版未保存
+                                    </span>
+                                ) : null}
+                            </div>
+                            <Button type='button' variant='ghost' size='sm' onClick={returnToPreview}>
+                                <ArrowLeft />
+                                返回预览
+                            </Button>
+                        </div>
+                        <p className='studio-mask-tip'>
+                            {editBaseMaskFile ? '已保留上传蒙版的透明区域，可继续涂抹。' : '涂抹需要修改的区域。'}
+                            蒙版外的细节也可能变化。
+                        </p>
+                        <MaskCanvas
+                            key={firstImagePreviewUrl}
+                            brushRadius={editBrushSize[0]}
+                            imageUrl={firstImagePreviewUrl}
+                            width={editOriginalImageSize.width}
+                            height={editOriginalImageSize.height}
+                            canvasRef={canvasRef}
+                            disabled={isLoading || isMaskPending}
+                            canUndo={maskHistory.past.length > 0 || activeStroke}
+                            canRedo={maskHistory.future.length > 0 && !activeStroke}
+                            onUndo={handleUndo}
+                            onRedo={handleRedo}
+                            onDrawStart={startDrawing}
+                            onDrawMove={drawLine}
+                            onDrawEnd={stopDrawing}
+                        />
+
+                        <div className='studio-brush'>
+                            <span id='brush-size-label'>
+                                <Paintbrush size={16} />
+                                画笔半径
+                            </span>
+                            <Slider
+                                id='brush-size-slider'
+                                min={5}
+                                max={100}
+                                step={1}
+                                aria-labelledby='brush-size-label'
+                                aria-valuetext={`${editBrushSize[0]} 像素`}
+                                value={editBrushSize}
+                                onValueChange={setEditBrushSize}
+                                disabled={isLoading || isMaskPending}
+                            />
+                            <span>{editBrushSize[0]} px</span>
+                        </div>
+                        {feedback && (
+                            <Alert ref={maskFeedbackRef} variant='destructive' className='studio-mask-feedback'>
+                                <AlertDescription>{feedback}</AlertDescription>
+                            </Alert>
+                        )}
+                        <div className='studio-mask-bottom'>
+                            <Button
+                                type='button'
+                                variant='outline'
+                                size='sm'
+                                onClick={() => maskInputRef.current?.click()}
+                                disabled={isLoading || isMaskPending || activeStroke || !editOriginalImageSize}
+                                title='上传与主图尺寸相同的 PNG 蒙版'>
+                                <UploadCloud />
+                                上传蒙版
+                            </Button>
+                            <input
+                                ref={maskInputRef}
+                                id='mask-file-input'
+                                aria-label='上传 PNG 蒙版'
+                                type='file'
+                                accept='image/png'
+                                onChange={handleMaskFileChange}
+                                className='hidden'
+                            />
+                            <Button
+                                type='button'
+                                variant='danger'
+                                size='sm'
+                                onClick={handleClearMask}
+                                disabled={isLoading || activeStroke || isMaskPending || (!hasMask && !feedback)}
+                                title='清除已上传的蒙版和所有笔画，可撤销'>
+                                <Eraser />
+                                清空
+                            </Button>
+                            <small>按住空格拖动 · 滚轮缩放</small>
+                            <Button
+                                type='button'
+                                size='sm'
+                                onClick={generateAndSaveMask}
+                                disabled={isLoading || isMaskPending || activeStroke || !hasMask}
+                                title={hasMask ? '保存蒙版供本次编辑使用' : '请先绘制或上传蒙版'}>
+                                {isMaskPending ? <Loader2 className='animate-spin' /> : <Save />}
+                                {isMaskPending ? '处理中…' : '保存蒙版'}
+                            </Button>
+                        </div>
+                    </div>,
+                    maskEditorHost
+                )}
+        </>
     );
 }

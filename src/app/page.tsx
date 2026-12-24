@@ -1,1023 +1,794 @@
 'use client';
 
+import { ConnectionGuide } from '@/components/connection-guide';
 import { EditingForm, type EditingFormData } from '@/components/editing-form';
 import { GenerationForm, type GenerationFormData } from '@/components/generation-form';
 import { HistoryPanel } from '@/components/history-panel';
+import { HistoryThumbnail } from '@/components/history-thumbnail';
 import { ImageOutput } from '@/components/image-output';
+import { LibraryStorageDialog } from '@/components/library-storage-dialog';
+import { ModeToggle } from '@/components/mode-toggle';
 import { PasswordDialog } from '@/components/password-dialog';
-import { ConnectionGuide } from '@/components/connection-guide';
-import type { ApiConfigStatus } from '@/lib/api-config';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { calculateApiCost, type ApiUsage, type CostDetails } from '@/lib/cost-utils';
-import { db, type ImageRecord } from '@/lib/db';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import {
-    DEFAULT_GPT_IMAGE_MODEL,
-    MAX_EDIT_IMAGES,
-    type HistoryGptImageModel,
-    type ImageBackground,
-    type ImageModeration,
-    type ImageOutputFormat,
-    type ImageQuality
-} from '@/lib/models';
-import { getPresetDimensions } from '@/lib/size-utils';
-import { useLiveQuery } from 'dexie-react-hooks';
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogFooter,
+    DialogHeader,
+    DialogTitle
+} from '@/components/ui/dialog';
+import { useComposerDraft } from '@/hooks/use-composer-draft';
+import { useEditingComposer } from '@/hooks/use-editing-composer';
+import { useGenerationComposer } from '@/hooks/use-generation-composer';
+import { useImageHistory } from '@/hooks/use-image-history';
+import { useImageTask } from '@/hooks/use-image-task';
+import { useKeyboardViewport } from '@/hooks/use-keyboard-viewport';
+import { useWorkbenchConfig } from '@/hooks/use-workbench-config';
+import { DEFAULT_COMPOSER_VALUES, historyComposerValues } from '@/lib/composer-draft';
+import { historyImageStorage, type DisplayImage, type HistoryMetadata } from '@/lib/history-types';
+import { createImageRequest } from '@/lib/image-request';
+import { readImageBlob } from '@/lib/image-response';
+import { isGptImageModel } from '@/lib/models';
+import { MAX_IMAGE_PAYLOAD_BYTES } from '@/lib/upload-limits';
+import {
+    CheckCheck,
+    ChevronDown,
+    CloudOff,
+    Eraser,
+    History,
+    ImageIcon,
+    Loader2,
+    SlidersHorizontal,
+    X
+} from 'lucide-react';
 import * as React from 'react';
 
-type HistoryImage = {
-    filename: string;
-};
-
-export type HistoryMetadata = {
-    timestamp: number;
-    images: HistoryImage[];
-    storageModeUsed?: 'fs' | 'indexeddb';
-    durationMs: number;
-    quality: ImageQuality;
-    background: ImageBackground;
-    moderation: ImageModeration;
-    prompt: string;
-    mode: 'generate' | 'edit';
-    costDetails: CostDetails | null;
-    output_format?: ImageOutputFormat;
-    /** Absent on entries written before the field existed; those were all produced by gpt-image-1. */
-    model?: HistoryGptImageModel;
-};
-
-type DrawnPoint = {
-    x: number;
-    y: number;
-    size: number;
-};
-
-const explicitModeClient = process.env.NEXT_PUBLIC_IMAGE_STORAGE_MODE;
-
-const vercelEnvClient = process.env.NEXT_PUBLIC_VERCEL_ENV;
-const isOnVercelClient = vercelEnvClient === 'production' || vercelEnvClient === 'preview';
-
-let effectiveStorageModeClient: 'fs' | 'indexeddb';
-
-if (explicitModeClient === 'fs') {
-    effectiveStorageModeClient = 'fs';
-} else if (explicitModeClient === 'indexeddb') {
-    effectiveStorageModeClient = 'indexeddb';
-} else if (isOnVercelClient) {
-    effectiveStorageModeClient = 'indexeddb';
-} else {
-    effectiveStorageModeClient = 'fs';
+type Surface = 'compose' | 'canvas' | 'history';
+const SURFACES = [
+    ['compose', '创作', SlidersHorizontal],
+    ['canvas', '画布', ImageIcon],
+    ['history', '记录', History]
+] as const;
+const MOBILE_QUERY = '(max-width: 767px)';
+function subscribeMobileView(onChange: () => void) {
+    const media = window.matchMedia(MOBILE_QUERY);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
 }
-console.log(
-    `Client Effective Storage Mode: ${effectiveStorageModeClient} (Explicit: ${explicitModeClient || 'unset'}, Vercel Env: ${vercelEnvClient || 'N/A'})`
-);
+const getMobileView = () => window.matchMedia(MOBILE_QUERY).matches;
+const getServerMobileView = () => false;
 
-type ApiImageResponseItem = {
-    filename: string;
-    b64_json?: string;
-    output_format: string;
-    path?: string;
-};
+function focusPrompt(mode: 'generate' | 'edit') {
+    requestAnimationFrame(() => {
+        if (document.querySelector('[role="dialog"][data-state="open"]')) return;
+        document.getElementById(mode === 'edit' ? 'edit-prompt' : 'prompt')?.focus();
+    });
+}
 
 export default function HomePage() {
+    useKeyboardViewport();
+    const isMobile = React.useSyncExternalStore(subscribeMobileView, getMobileView, getServerMobileView);
     const [mode, setMode] = React.useState<'generate' | 'edit'>('generate');
-    const [isPasswordRequiredByBackend, setIsPasswordRequiredByBackend] = React.useState<boolean | null>(null);
-    const [clientPasswordHash, setClientPasswordHash] = React.useState<string | null>(null);
-    const [isLoading, setIsLoading] = React.useState(false);
-    const [generationStartTime, setGenerationStartTime] = React.useState<number | null>(null);
+    const [surface, setSurface] = React.useState<Surface>('compose');
     const [isSendingToEdit, setIsSendingToEdit] = React.useState(false);
-    const [error, setError] = React.useState<string | null>(null);
-    const [latestImageBatch, setLatestImageBatch] = React.useState<{ path: string; filename: string }[] | null>(null);
-    const [imageOutputView, setImageOutputView] = React.useState<'grid' | number>('grid');
-    const [history, setHistory] = React.useState<HistoryMetadata[]>([]);
-    const [isInitialLoad, setIsInitialLoad] = React.useState(true);
-    const blobUrlCacheRef = React.useRef<Map<string, string>>(new Map());
-    const [isPasswordDialogOpen, setIsPasswordDialogOpen] = React.useState(false);
-    const [passwordDialogContext, setPasswordDialogContext] = React.useState<'initial' | 'retry'>('initial');
-    const [apiConfigured, setApiConfigured] = React.useState<boolean | null>(null);
-    const [apiConfigSource, setApiConfigSource] = React.useState<ApiConfigStatus['source']>('none');
-    const [configCheckFailed, setConfigCheckFailed] = React.useState(false);
-    const [configError, setConfigError] = React.useState<string | null>(null);
-    const configRequestVersionRef = React.useRef(0);
-    const [skipDeleteConfirmation, setSkipDeleteConfirmation] = React.useState<boolean>(false);
-    const [itemToDeleteConfirm, setItemToDeleteConfirm] = React.useState<HistoryMetadata | null>(null);
-    const [dialogCheckboxStateSkipConfirm, setDialogCheckboxStateSkipConfirm] = React.useState<boolean>(false);
-
-    const allDbImages = useLiveQuery<ImageRecord[] | undefined>(() => db.images.toArray(), []);
-
-    const [editImageFiles, setEditImageFiles] = React.useState<File[]>([]);
-    const [editSourceImagePreviewUrls, setEditSourceImagePreviewUrls] = React.useState<string[]>([]);
-    const editPreviewUrlsRef = React.useRef<string[]>([]);
-    const [editPrompt, setEditPrompt] = React.useState('');
-    const [editN, setEditN] = React.useState([1]);
-    const [editSize, setEditSize] = React.useState<EditingFormData['size']>('auto');
-    const [editCustomWidth, setEditCustomWidth] = React.useState<number>(1024);
-    const [editCustomHeight, setEditCustomHeight] = React.useState<number>(1024);
-    const [editQuality, setEditQuality] = React.useState<EditingFormData['quality']>('auto');
-    const [editOutputFormat, setEditOutputFormat] = React.useState<EditingFormData['output_format']>('png');
-    const [editCompression, setEditCompression] = React.useState([100]);
-    const [editBackground, setEditBackground] = React.useState<EditingFormData['background']>('auto');
-    const [editModeration, setEditModeration] = React.useState<EditingFormData['moderation']>('auto');
-    const [editBrushSize, setEditBrushSize] = React.useState([20]);
-    const [editShowMaskEditor, setEditShowMaskEditor] = React.useState(false);
-    const [editGeneratedMaskFile, setEditGeneratedMaskFile] = React.useState<File | null>(null);
-    const [editIsMaskSaved, setEditIsMaskSaved] = React.useState(false);
-    const [editOriginalImageSize, setEditOriginalImageSize] = React.useState<{ width: number; height: number } | null>(
-        null
-    );
-    const [editDrawnPoints, setEditDrawnPoints] = React.useState<DrawnPoint[]>([]);
-    const [editMaskPreviewUrl, setEditMaskPreviewUrl] = React.useState<string | null>(null);
-
-    const [genModel, setGenModel] = React.useState<GenerationFormData['model']>(DEFAULT_GPT_IMAGE_MODEL);
-    const [genPrompt, setGenPrompt] = React.useState('');
-    const [genN, setGenN] = React.useState([1]);
-    const [genSize, setGenSize] = React.useState<GenerationFormData['size']>('auto');
-    const [genCustomWidth, setGenCustomWidth] = React.useState<number>(1024);
-    const [genCustomHeight, setGenCustomHeight] = React.useState<number>(1024);
-    const [genQuality, setGenQuality] = React.useState<GenerationFormData['quality']>('auto');
-    const [genOutputFormat, setGenOutputFormat] = React.useState<GenerationFormData['output_format']>('png');
-    const [genCompression, setGenCompression] = React.useState([100]);
-    const [genBackground, setGenBackground] = React.useState<GenerationFormData['background']>('auto');
-    const [genModeration, setGenModeration] = React.useState<GenerationFormData['moderation']>('auto');
-
-    const [editModel, setEditModel] = React.useState<EditingFormData['model']>(DEFAULT_GPT_IMAGE_MODEL);
-
-    // Streaming state (shared between generate and edit modes)
-    const [enableStreaming, setEnableStreaming] = React.useState(false);
-    const [partialImages, setPartialImages] = React.useState<1 | 2 | 3>(2);
-    // Streaming preview images (base64 data URLs for partial images during streaming)
-    const [streamingPreviewImages, setStreamingPreviewImages] = React.useState<Map<number, string>>(new Map());
-
-    const refreshApiConfig = React.useCallback(() => {
-        const version = ++configRequestVersionRef.current;
-        return fetch('/api/config', { cache: 'no-store' })
-            .then(async (response) => {
-                const data: ApiConfigStatus & { error?: string } = await response.json();
-                if (version !== configRequestVersionRef.current) return;
-                if (!response.ok) throw new Error(data.error || '配置状态读取失败，请稍后重试。');
-                setApiConfigured(data.configured);
-                setApiConfigSource(data.source);
-                setConfigCheckFailed(false);
-                setConfigError(null);
-            })
-            .catch((cause: unknown) => {
-                if (version !== configRequestVersionRef.current) return;
-                setConfigCheckFailed(true);
-                setConfigError(cause instanceof Error ? cause.message : '配置状态读取失败，请稍后重试。');
-            });
-    }, []);
-
-    React.useEffect(() => {
-        void refreshApiConfig();
-    }, [refreshApiConfig]);
-
-    const getImageSrc = React.useCallback(
-        (filename: string): string | undefined => {
-            const cached = blobUrlCacheRef.current.get(filename);
-            if (cached) return cached;
-
-            const record = allDbImages?.find((img) => img.filename === filename);
-            if (record?.blob) {
-                const url = URL.createObjectURL(record.blob);
-                blobUrlCacheRef.current.set(filename, url);
-                return url;
-            }
-
-            return undefined;
+    const [replaceSource, setReplaceSource] = React.useState<DisplayImage | null>(null);
+    const [maskHost, setMaskHost] = React.useState<HTMLDivElement | null>(null);
+    const [historyExpanded, setHistoryExpanded] = React.useState(true);
+    const [itemToDelete, setItemToDelete] = React.useState<HistoryMetadata | null>(null);
+    const [skipDialog, setSkipDialog] = React.useState(false);
+    const [clearOpen, setClearOpen] = React.useState(false);
+    const [clearError, setClearError] = React.useState<string | null>(null);
+    const [settingsOpen, setSettingsOpen] = React.useState(false);
+    const [clearDraftOpen, setClearDraftOpen] = React.useState(false);
+    const [storageOpen, setStorageOpen] = React.useState(false);
+    const [reuseEntry, setReuseEntry] = React.useState<HistoryMetadata | null>(null);
+    const [notice, setNotice] = React.useState<string | null>(null);
+    const [compareUrl, setCompareUrl] = React.useState<string | null>(null);
+    const sending = React.useRef<{ version: number; controller: AbortController | null }>({
+        version: 0,
+        controller: null
+    });
+    const config = useWorkbenchConfig();
+    const library = useImageHistory(surface === 'history', config.invalidPassword);
+    const task = useImageTask({
+        onStart: () => {
+            setNotice(null);
+            library.beginTask();
         },
-        [allDbImages]
-    );
-
-    React.useEffect(() => {
-        const cache = blobUrlCacheRef.current;
-        return () => {
-            cache.forEach((url) => URL.revokeObjectURL(url));
-            cache.clear();
-        };
-    }, []);
-
-    React.useEffect(() => {
-        for (const previousUrl of editPreviewUrlsRef.current) {
-            if (!editSourceImagePreviewUrls.includes(previousUrl)) URL.revokeObjectURL(previousUrl);
-        }
-        editPreviewUrlsRef.current = editSourceImagePreviewUrls;
-    }, [editSourceImagePreviewUrls]);
-
-    React.useEffect(() => {
-        let cancelled = false;
-
-        queueMicrotask(() => {
-            if (cancelled) return;
-
-            try {
-                const storedHistory = localStorage.getItem('openaiImageHistory');
-                if (storedHistory) {
-                    const parsedHistory: HistoryMetadata[] = JSON.parse(storedHistory);
-                    if (Array.isArray(parsedHistory)) {
-                        setHistory(parsedHistory);
-                    } else {
-                        console.warn('Invalid history data found in localStorage.');
-                        localStorage.removeItem('openaiImageHistory');
-                    }
-                }
-            } catch (e) {
-                console.error('Failed to load or parse history from localStorage:', e);
-                localStorage.removeItem('openaiImageHistory');
-            }
-            setIsInitialLoad(false);
-        });
-
-        return () => {
-            cancelled = true;
-        };
-    }, []);
-
-    React.useEffect(() => {
-        const fetchAuthStatus = async () => {
-            try {
-                const response = await fetch('/api/auth-status');
-                if (!response.ok) {
-                    throw new Error('Failed to fetch auth status');
-                }
-                const data = await response.json();
-                setIsPasswordRequiredByBackend(data.passwordRequired);
-            } catch (error) {
-                console.error('Error fetching auth status:', error);
-                setIsPasswordRequiredByBackend(false);
-            }
-        };
-
-        fetchAuthStatus();
-
-        let cancelled = false;
-        queueMicrotask(() => {
-            if (cancelled) return;
-
-            const storedHash = localStorage.getItem('clientPasswordHash');
-            if (storedHash) {
-                setClientPasswordHash(storedHash);
-            }
-        });
-
-        return () => {
-            cancelled = true;
-        };
-    }, []);
-
-    React.useEffect(() => {
-        if (!isInitialLoad) {
-            try {
-                localStorage.setItem('openaiImageHistory', JSON.stringify(history));
-            } catch (e) {
-                console.error('Failed to save history to localStorage:', e);
-            }
-        }
-    }, [history, isInitialLoad]);
-
-    React.useEffect(() => {
-        return () => {
-            editPreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
-        };
-    }, []);
-
-    React.useEffect(() => {
-        let cancelled = false;
-
-        queueMicrotask(() => {
-            if (cancelled) return;
-
-            const storedPref = localStorage.getItem('imageGenSkipDeleteConfirm');
-            if (storedPref === 'true') {
-                setSkipDeleteConfirmation(true);
-            } else if (storedPref === 'false') {
-                setSkipDeleteConfirmation(false);
-            }
-        });
-
-        return () => {
-            cancelled = true;
-        };
-    }, []);
-
-    React.useEffect(() => {
-        localStorage.setItem('imageGenSkipDeleteConfirm', String(skipDeleteConfirmation));
-    }, [skipDeleteConfirmation]);
-
-    React.useEffect(() => {
-        const handlePaste = (event: ClipboardEvent) => {
-            if (mode !== 'edit' || !event.clipboardData) {
-                return;
-            }
-
-            if (editImageFiles.length >= MAX_EDIT_IMAGES) {
-                alert(`最多可添加 ${MAX_EDIT_IMAGES} 张参考图，无法继续粘贴。`);
-                return;
-            }
-
-            const items = event.clipboardData.items;
-            for (let i = 0; i < items.length; i++) {
-                if (items[i].type.indexOf('image') !== -1) {
-                    const file = items[i].getAsFile();
-                    if (file) {
-                        event.preventDefault();
-
-                        const previewUrl = URL.createObjectURL(file);
-
-                        setEditImageFiles((prevFiles) => [...prevFiles, file]);
-                        setEditSourceImagePreviewUrls((prevUrls) => [...prevUrls, previewUrl]);
-
-                        break;
-                    }
-                }
-            }
-        };
-
-        window.addEventListener('paste', handlePaste);
-
-        return () => {
-            window.removeEventListener('paste', handlePaste);
-        };
-    }, [mode, editImageFiles.length]);
-
-    async function sha256Client(text: string): Promise<string> {
-        const encoder = new TextEncoder();
-        const data = encoder.encode(text);
-        const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-        const hashArray = Array.from(new Uint8Array(hashBuffer));
-        const hashHex = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-        return hashHex;
-    }
-
-    const handleSavePassword = async (password: string) => {
-        if (!password.trim()) {
-            setError('访问密码不能为空。');
-            return;
-        }
-        try {
-            const hash = await sha256Client(password);
-            localStorage.setItem('clientPasswordHash', hash);
-            setClientPasswordHash(hash);
-            setError(null);
-            setIsPasswordDialogOpen(false);
-            // Saving credentials never submits a billable image request automatically.
-        } catch (e) {
-            console.error('Error hashing password:', e);
-            setError('密码处理失败，请刷新页面后重试。');
-        }
-    };
-
-    const handleOpenPasswordDialog = () => {
-        setPasswordDialogContext('initial');
-        setIsPasswordDialogOpen(true);
-    };
-
-    const getMimeTypeFromFormat = (format: string): string => {
-        if (format === 'jpeg') return 'image/jpeg';
-        if (format === 'webp') return 'image/webp';
-
-        return 'image/png';
-    };
-
-    // Shared tail for streamed and non-streamed responses: persist blobs (indexeddb mode), show the batch, record history.
-    const processApiImages = async (
-        images: ApiImageResponseItem[],
-        usage: ApiUsage | undefined,
-        durationMs: number
-    ) => {
-        const isGenerate = mode === 'generate';
-        const currentModel = isGenerate ? genModel : editModel;
-        const newHistoryEntry: HistoryMetadata = {
-            timestamp: Date.now(),
-            images: images.map((img) => ({ filename: img.filename })),
-            storageModeUsed: effectiveStorageModeClient,
-            durationMs,
-            quality: isGenerate ? genQuality : editQuality,
-            background: isGenerate ? genBackground : editBackground,
-            moderation: isGenerate ? genModeration : editModeration,
-            output_format: isGenerate ? genOutputFormat : editOutputFormat,
-            prompt: isGenerate ? genPrompt : editPrompt,
-            mode,
-            costDetails: calculateApiCost(usage, currentModel),
-            model: currentModel
-        };
-
-        let newImageBatchPromises: Promise<{ path: string; filename: string } | null>[];
-        if (effectiveStorageModeClient === 'indexeddb') {
-            newImageBatchPromises = images.map(async (img) => {
-                if (!img.b64_json) {
-                    console.warn(`Image ${img.filename} missing b64_json in indexeddb mode.`);
-                    return null;
-                }
-                try {
-                    const byteCharacters = atob(img.b64_json);
-                    const byteNumbers = new Array(byteCharacters.length);
-                    for (let i = 0; i < byteCharacters.length; i++) {
-                        byteNumbers[i] = byteCharacters.charCodeAt(i);
-                    }
-                    const byteArray = new Uint8Array(byteNumbers);
-
-                    const actualMimeType = getMimeTypeFromFormat(img.output_format);
-                    const blob = new Blob([byteArray], { type: actualMimeType });
-
-                    await db.images.put({ filename: img.filename, blob });
-
-                    const blobUrl = URL.createObjectURL(blob);
-                    blobUrlCacheRef.current.set(img.filename, blobUrl);
-
-                    return { filename: img.filename, path: blobUrl };
-                } catch (dbError) {
-                    console.error(`Error saving blob ${img.filename} to IndexedDB:`, dbError);
-                    setError(`图片 ${img.filename} 未能保存到浏览器，请及时下载原图。`);
-                    return null;
-                }
-            });
-        } else {
-            newImageBatchPromises = images
-                .filter((img) => !!img.path)
-                .map((img) => Promise.resolve({ path: img.path!, filename: img.filename }));
-        }
-
-        const processedImages = (await Promise.all(newImageBatchPromises)).filter(Boolean) as {
-            path: string;
-            filename: string;
-        }[];
-
-        setLatestImageBatch(processedImages);
-        setImageOutputView(processedImages.length > 1 ? 'grid' : 0);
-        setStreamingPreviewImages(new Map());
-        setHistory((prevHistory) => [newHistoryEntry, ...prevHistory]);
-    };
-
-    const handleApiCall = async (formData: GenerationFormData | EditingFormData) => {
-        if (isLoading) return;
-        const startTime = Date.now();
-        let durationMs = 0;
-        let completedStreamImages: ApiImageResponseItem[] = [];
-        let streamResultRecorded = false;
-
-        setIsLoading(true);
-        setGenerationStartTime(startTime);
-        setError(null);
-        setLatestImageBatch(null);
-        setImageOutputView('grid');
-        setStreamingPreviewImages(new Map());
-
-        const apiFormData = new FormData();
-        if (isPasswordRequiredByBackend && clientPasswordHash) {
-            apiFormData.append('passwordHash', clientPasswordHash);
-        } else if (isPasswordRequiredByBackend && !clientPasswordHash) {
-            setError('请先点击锁形按钮配置访问密码，再手动提交。');
-            setPasswordDialogContext('initial');
-            setIsPasswordDialogOpen(true);
-            setIsLoading(false);
-            setGenerationStartTime(null);
-            return;
-        }
-        apiFormData.append('mode', mode);
-
-        // Add streaming parameters if enabled
-        if (enableStreaming) {
-            apiFormData.append('stream', 'true');
-            apiFormData.append('partial_images', partialImages.toString());
-        }
-
-        if (mode === 'generate') {
-            const genData = formData as GenerationFormData;
-            apiFormData.append('model', genModel);
-            apiFormData.append('prompt', genPrompt);
-            apiFormData.append('n', genN[0].toString());
-            const genSizeToSend =
-                genSize === 'custom'
-                    ? `${genCustomWidth}x${genCustomHeight}`
-                    : (getPresetDimensions(genSize) ?? genSize);
-            apiFormData.append('size', genSizeToSend);
-            apiFormData.append('quality', genQuality);
-            apiFormData.append('output_format', genOutputFormat);
-            if (
-                (genOutputFormat === 'jpeg' || genOutputFormat === 'webp') &&
-                genData.output_compression !== undefined
-            ) {
-                apiFormData.append('output_compression', genData.output_compression.toString());
-            }
-            apiFormData.append('background', genBackground);
-            apiFormData.append('moderation', genModeration);
-        } else {
-            const editData = formData as EditingFormData;
-            apiFormData.append('model', editModel);
-            apiFormData.append('prompt', editPrompt);
-            apiFormData.append('n', editN[0].toString());
-            const editSizeToSend =
-                editSize === 'custom'
-                    ? `${editCustomWidth}x${editCustomHeight}`
-                    : (getPresetDimensions(editSize) ?? editSize);
-            apiFormData.append('size', editSizeToSend);
-            apiFormData.append('quality', editQuality);
-            apiFormData.append('output_format', editOutputFormat);
-            if (
-                (editOutputFormat === 'jpeg' || editOutputFormat === 'webp') &&
-                editData.output_compression !== undefined
-            ) {
-                apiFormData.append('output_compression', editData.output_compression.toString());
-            }
-            apiFormData.append('background', editBackground);
-            apiFormData.append('moderation', editModeration);
-
-            editImageFiles.forEach((file, index) => {
-                apiFormData.append(`image_${index}`, file, file.name);
-            });
-            if (editGeneratedMaskFile) {
-                apiFormData.append('mask', editGeneratedMaskFile, editGeneratedMaskFile.name);
-            }
-        }
-
-        try {
-            const response = await fetch('/api/images', {
-                method: 'POST',
-                body: apiFormData
-            });
-
-            // Check if response is SSE (streaming)
-            const contentType = response.headers.get('content-type');
-            if (contentType?.includes('text/event-stream')) {
-                if (!response.body) {
-                    throw new Error('服务器未返回图片数据流。');
-                }
-
-                const reader = response.body.getReader();
-                const decoder = new TextDecoder();
-                let buffer = '';
-                let receivedFinalImages = false;
-
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-
-                    buffer += decoder.decode(value, { stream: true });
-
-                    // Process complete SSE events
-                    const lines = buffer.split('\n\n');
-                    buffer = lines.pop() || ''; // Keep incomplete event in buffer
-
-                    for (const line of lines) {
-                        if (line.startsWith('data: ')) {
-                            const jsonStr = line.slice(6);
-                            try {
-                                const event = JSON.parse(jsonStr);
-
-                                if (event.type === 'partial_image') {
-                                    // Update streaming preview with partial image
-                                    const imageIndex = event.index ?? 0;
-                                    const mimeType = getMimeTypeFromFormat(
-                                        mode === 'generate' ? genOutputFormat : editOutputFormat
-                                    );
-                                    const dataUrl = `data:${mimeType};base64,${event.b64_json}`;
-                                    setStreamingPreviewImages((prev) => {
-                                        const newMap = new Map(prev);
-                                        newMap.set(imageIndex, dataUrl);
-                                        return newMap;
-                                    });
-                                } else if (event.type === 'completed' && event.filename) {
-                                    completedStreamImages.push({
-                                        filename: event.filename,
-                                        path: event.path,
-                                        b64_json: event.b64_json,
-                                        output_format: event.output_format || (mode === 'generate' ? genOutputFormat : editOutputFormat)
-                                    });
-                                } else if (event.type === 'error') {
-                                    throw new Error(event.error || '图片生成过程发生错误，请检查用量后再手动重试。');
-                                } else if (event.type === 'done') {
-                                    // Finalize with all completed images
-                                    durationMs = Date.now() - startTime;
-
-                                    if (event.images && event.images.length > 0) {
-                                        completedStreamImages = event.images;
-                                        await processApiImages(event.images, event.usage, durationMs);
-                                        streamResultRecorded = true;
-                                        receivedFinalImages = true;
-                                    }
-                                }
-                            } catch (parseError) {
-                                await reader.cancel();
-                                throw parseError;
-                            }
-                        }
-                    }
-                }
-
-                if (!receivedFinalImages) {
-                    throw new Error('连接已结束，但未收到完整图片。请先检查历史记录和官方用量，再决定是否重试。');
-                }
-                return;
-            }
-
-            // Non-streaming response handling (original code)
-            const result = await response.json();
-
-            if (!response.ok) {
-                if (response.status === 401 && result.code === 'invalid_password' && isPasswordRequiredByBackend) {
-                    setError('访问密码不正确或尚未填写，请重新配置后手动提交。');
-                    setPasswordDialogContext('retry');
-                    setIsPasswordDialogOpen(true);
-
-                    return;
-                }
-                throw new Error(result.error || `请求失败（HTTP ${response.status}），请稍后手动重试。`);
-            }
-
-            if (result.images && result.images.length > 0) {
-                durationMs = Date.now() - startTime;
-                await processApiImages(result.images, result.usage, durationMs);
-            } else {
-                setLatestImageBatch(null);
-                throw new Error('接口未返回有效图片，请检查官方用量后再决定是否重试。');
-            }
-        } catch (err: unknown) {
-            durationMs = Date.now() - startTime;
-            const errorMessage = err instanceof TypeError
-                ? '无法连接工作台，请确认服务正在运行。'
-                : err instanceof Error ? err.message : '请求发生异常，请稍后手动重试。';
-            if (completedStreamImages.length > 0) {
-                if (!streamResultRecorded) {
-                    await processApiImages(completedStreamImages, undefined, durationMs);
-                }
-                setError(`已保留完成的 ${completedStreamImages.length} 张图片，可先下载。${errorMessage}`);
-            } else {
-                setError(errorMessage);
-                setLatestImageBatch(null);
-            }
-            setStreamingPreviewImages(new Map());
-        } finally {
-            if (durationMs === 0) durationMs = Date.now() - startTime;
-            setIsLoading(false);
-            setGenerationStartTime(null);
-        }
-    };
-
-    const handleHistorySelect = React.useCallback(
-        (item: HistoryMetadata) => {
-            const originalStorageMode = item.storageModeUsed || 'fs';
-
-            const selectedBatchPromises = item.images.map(async (imgInfo) => {
-                let path: string | undefined;
-                if (originalStorageMode === 'indexeddb') {
-                    path = getImageSrc(imgInfo.filename);
-                } else {
-                    path = `/api/image/${imgInfo.filename}`;
-                }
-
-                if (path) {
-                    return { path, filename: imgInfo.filename };
-                } else {
-                    console.warn(
-                        `Could not get image source for history item: ${imgInfo.filename} (mode: ${originalStorageMode})`
-                    );
-                    setError(`无法读取图片 ${imgInfo.filename}。`);
-                    return null;
-                }
-            });
-
-            Promise.all(selectedBatchPromises).then((resolvedBatch) => {
-                const validImages = resolvedBatch.filter(Boolean) as { path: string; filename: string }[];
-
-                if (validImages.length !== item.images.length) {
-                    setError(
-                        '部分历史图片无法读取，可能已被删除或浏览器存储已被清理。'
-                    );
-                } else {
-                    setError(null);
-                }
-
-                setLatestImageBatch(validImages.length > 0 ? validImages : null);
-                setImageOutputView(validImages.length > 1 ? 'grid' : 0);
-            });
+        onResult: library.recordResult,
+        onError: library.setError,
+        onInvalidPassword: config.invalidPassword,
+        onNotice: setNotice
+    });
+    const generation = useGenerationComposer();
+    const editing = useEditingComposer();
+    const generationDraft = useComposerDraft('generate', generation.draft, generation.restoreDraft);
+    const editingDraft = useComposerDraft('edit', editing.draft, editing.restoreDraft);
+    const activeDraft = mode === 'generate' ? generationDraft : editingDraft;
+    const { setPrompt } = generation;
+    const { loadImage } = editing;
+    const { setError } = library;
+    const pickIdea = React.useCallback(
+        (idea: string) => {
+            setPrompt(idea);
+            setSurface('compose');
+            focusPrompt('generate');
         },
-        [getImageSrc]
+        [setPrompt]
     );
-
-    const handleClearHistory = React.useCallback(async () => {
-        const confirmationMessage =
-            effectiveStorageModeClient === 'indexeddb'
-                ? '确认清空所有历史记录？浏览器中的图片也会被永久删除，无法撤销。'
-                : '确认清空当前浏览器的历史索引？此操作无法撤销，工作台已保存的原图会保留。';
-
-        if (window.confirm(confirmationMessage)) {
-            setHistory([]);
-            setLatestImageBatch(null);
-            setImageOutputView('grid');
-            setError(null);
-
-            try {
-                localStorage.removeItem('openaiImageHistory');
-
-                if (effectiveStorageModeClient === 'indexeddb') {
-                    await db.images.clear();
-                    blobUrlCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
-                    blobUrlCacheRef.current.clear();
-                }
-            } catch (e) {
-                console.error('Failed during history clearing:', e);
-                setError('清空历史记录失败，请检查浏览器存储是否可用。');
-            }
-        }
+    const chooseFiles = React.useCallback(() => {
+        setSurface('compose');
+        document.getElementById('image-files-input')?.click();
+    }, []);
+    React.useEffect(
+        () => () => {
+            if (compareUrl) URL.revokeObjectURL(compareUrl);
+        },
+        [compareUrl]
+    );
+    const maskVisible = mode === 'edit' && editing.showMaskEditor && !task.isLoading;
+    const previousMask = React.useRef(false);
+    React.useEffect(() => {
+        if (maskVisible && !previousMask.current) queueMicrotask(() => setSurface('canvas'));
+        previousMask.current = maskVisible;
+    }, [maskVisible]);
+    React.useEffect(() => {
+        const current = sending.current;
+        return () => {
+            current.version++;
+            current.controller?.abort();
+        };
     }, []);
 
-    const handleSendToEdit = async (filename: string) => {
-        if (isSendingToEdit) return;
-        setIsSendingToEdit(true);
-        setError(null);
-
-        const alreadyExists = editImageFiles.some((file) => file.name === filename);
-        if (mode === 'edit' && alreadyExists) {
-            setIsSendingToEdit(false);
+    const cancelSending = () => {
+        sending.current.version++;
+        sending.current.controller?.abort();
+        sending.current.controller = null;
+        setIsSendingToEdit(false);
+    };
+    const changeMode = (next: 'generate' | 'edit') => {
+        cancelSending();
+        setMode(next);
+    };
+    const openSettings = () => {
+        setSettingsOpen(true);
+        void config.refresh();
+    };
+    const selectHistory = async (entry: HistoryMetadata) => {
+        cancelSending();
+        setCompareUrl(null);
+        editing.formProps.setEditShowMaskEditor(false);
+        setSurface('canvas');
+        await library.selectHistory(entry);
+        if (surface === 'history') {
+            requestAnimationFrame(() => {
+                if (document.activeElement === document.body)
+                    document.querySelector<HTMLElement>('.studio-output')?.focus({ preventScroll: true });
+            });
+        }
+    };
+    const submit = async (data: GenerationFormData | EditingFormData) => {
+        if (task.isLoading || isSendingToEdit || !activeDraft.ready) return;
+        if (config.config.configured !== true || config.configError) {
+            openSettings();
             return;
         }
-
-        if (mode === 'edit' && editImageFiles.length >= MAX_EDIT_IMAGES) {
-            setError(`最多可添加 ${MAX_EDIT_IMAGES} 张参考图。`);
-            setIsSendingToEdit(false);
+        if (config.passwordRequired && !config.passwordHash) {
+            config.setPasswordOpen(true);
             return;
         }
-
-        try {
-            let blob: Blob | undefined;
-            let mimeType: string = 'image/png';
-
-            if (effectiveStorageModeClient === 'indexeddb') {
-                const record = allDbImages?.find((img) => img.filename === filename);
-                if (record?.blob) {
-                    blob = record.blob;
-                    mimeType = blob.type || mimeType;
-                } else {
-                    throw new Error(`浏览器中找不到图片 ${filename}。`);
-                }
-            } else {
-                const response = await fetch(`/api/image/${filename}`);
-                if (!response.ok) {
-                    throw new Error(`读取原图失败（HTTP ${response.status}），图片可能已被删除。`);
-                }
-                blob = await response.blob();
-                mimeType = response.headers.get('Content-Type') || mimeType;
+        const options = mode === 'generate' ? generation : editing.formProps;
+        const request = createImageRequest(data, mode, options.enableStreaming, options.partialImages);
+        setCompareUrl(
+            request.mode === 'edit' && request.imageFiles[0] ? URL.createObjectURL(request.imageFiles[0]) : null
+        );
+        editing.formProps.setEditShowMaskEditor(false);
+        setSurface('canvas');
+        await task.run(request, config.passwordHash);
+    };
+    const sendToEdit = React.useCallback(
+        async (image: DisplayImage) => {
+            if (task.isLoading || sending.current.controller) return;
+            if (!editingDraft.ready) {
+                setNotice('请先完成编辑草稿恢复，或选择暂不恢复，再继续编辑。');
+                return;
             }
-
-            if (!blob) {
-                throw new Error(`无法取得图片 ${filename} 的数据。`);
-            }
-
-            const newFile = new File([blob], filename, { type: mimeType });
-            const newPreviewUrl = URL.createObjectURL(blob);
-
-            editSourceImagePreviewUrls.forEach((url) => URL.revokeObjectURL(url));
-
-            setEditImageFiles([newFile]);
-            setEditSourceImagePreviewUrls([newPreviewUrl]);
-
-            if (mode === 'generate') {
+            const controller = new AbortController();
+            const version = ++sending.current.version;
+            sending.current.controller = controller;
+            setIsSendingToEdit(true);
+            setNotice(null);
+            setError(null);
+            try {
+                const response = await fetch(image.path, { signal: controller.signal });
+                const blob = await readImageBlob(response, MAX_IMAGE_PAYLOAD_BYTES, {
+                    unavailable: '原图不可用，无法继续编辑。',
+                    tooLarge: `原图超过编辑上限 ${MAX_IMAGE_PAYLOAD_BYTES / 1024 / 1024} MiB，请先下载并压缩后再上传。`
+                });
+                if (version !== sending.current.version) return;
+                loadImage(new File([blob], image.filename, { type: blob.type || 'image/png' }));
                 setMode('edit');
+                setSurface('compose');
+                focusPrompt('edit');
+            } catch (cause) {
+                if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法读取原图。');
+            } finally {
+                if (version === sending.current.version) {
+                    sending.current.controller = null;
+                    setIsSendingToEdit(false);
+                }
             }
-        } catch (err: unknown) {
-            console.error('Error sending image to edit:', err);
-            const errorMessage = err instanceof Error ? err.message : '无法将图片加入编辑区。';
-            setError(errorMessage);
-        } finally {
-            setIsSendingToEdit(false);
+        },
+        [task.isLoading, editingDraft.ready, loadImage, setError]
+    );
+    const protectSources =
+        editing.imageFiles.length > 1 ||
+        !!editing.formProps.editBaseMaskFile ||
+        !!editing.formProps.editGeneratedMaskFile ||
+        !!editing.formProps.editDrawnPoints.length;
+    const requestDelete = (entry: HistoryMetadata) => {
+        if (library.deleting || library.retrying) return;
+        if (
+            config.passwordRequired &&
+            !config.passwordHash &&
+            entry.images.some((image) => historyImageStorage(image, entry) === 'fs')
+        ) {
+            config.setPasswordOpen(true);
+            return;
+        }
+        if (config.skipDelete) void library.deleteItem(entry, config.passwordHash);
+        else {
+            setSkipDialog(config.skipDelete);
+            setItemToDelete(entry);
         }
     };
-
-    const executeDeleteItem = React.useCallback(
-        async (item: HistoryMetadata) => {
-            if (!item) return;
-            setError(null);
-
-            const { images: imagesInEntry, storageModeUsed, timestamp } = item;
-            const filenamesToDelete = imagesInEntry.map((img) => img.filename);
-
-            try {
-                if (storageModeUsed === 'indexeddb') {
-                    await db.images.where('filename').anyOf(filenamesToDelete).delete();
-                    filenamesToDelete.forEach((fn) => {
-                        const url = blobUrlCacheRef.current.get(fn);
-                        if (url) URL.revokeObjectURL(url);
-                        blobUrlCacheRef.current.delete(fn);
-                    });
-                } else if (storageModeUsed === 'fs') {
-                    const apiPayload: { filenames: string[]; passwordHash?: string } = {
-                        filenames: filenamesToDelete
-                    };
-                    if (isPasswordRequiredByBackend && clientPasswordHash) {
-                        apiPayload.passwordHash = clientPasswordHash;
-                    }
-
-                    const response = await fetch('/api/image-delete', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(apiPayload)
-                    });
-
-                    const result = await response.json();
-                    if (!response.ok) {
-                        throw new Error(result.error || `删除失败（HTTP ${response.status}）。`);
-                    }
+    const confirmDelete = async () => {
+        if (!itemToDelete || library.deleting || library.retrying) return;
+        if (await library.deleteItem(itemToDelete, config.passwordHash)) config.setSkipDelete(skipDialog);
+        setItemToDelete(null);
+    };
+    const draftStatus = (
+        <div className='studio-draft-status'>
+            <span role='status' title='草稿保存在当前浏览器'>
+                {activeDraft.status === 'failed' ? (
+                    <CloudOff />
+                ) : activeDraft.status === 'loading' || activeDraft.status === 'saving' ? (
+                    <Loader2 className='animate-spin' />
+                ) : (
+                    <CheckCheck />
+                )}
+                {activeDraft.status === 'loading'
+                    ? '正在恢复草稿'
+                    : activeDraft.status === 'failed'
+                      ? '草稿未保存'
+                      : activeDraft.status === 'saving'
+                        ? '正在保存草稿'
+                        : '草稿已保存'}
+            </span>
+            <Button
+                type='button'
+                variant='danger'
+                size='sm'
+                disabled={task.isLoading || isSendingToEdit || !activeDraft.ready}
+                onClick={() => setClearDraftOpen(true)}>
+                <Eraser />
+                清空草稿
+            </Button>
+        </div>
+    );
+    const commonForm = {
+        onSubmit: submit,
+        isLoading: task.isLoading || isSendingToEdit || !activeDraft.ready,
+        currentMode: mode,
+        isPasswordRequiredByBackend: config.passwordRequired,
+        clientPasswordHash: config.passwordHash,
+        onOpenPasswordDialog: () => config.setPasswordOpen(true),
+        busyLabel: task.isLoading
+            ? task.isCancelling
+                ? '正在停止…'
+                : task.taskMode === 'edit'
+                  ? '正在编辑…'
+                  : '正在生成…'
+            : isSendingToEdit
+              ? '正在读取原图…'
+              : '正在恢复草稿…',
+        isCancelling: task.isCancelling,
+        onCancel: task.isLoading
+            ? task.cancel
+            : isSendingToEdit
+              ? () => {
+                    cancelSending();
+                    setNotice('已停止读取原图。');
                 }
-
-                setHistory((prevHistory) => prevHistory.filter((h) => h.timestamp !== timestamp));
-                setLatestImageBatch((prev) =>
-                    prev && prev.some((img) => filenamesToDelete.includes(img.filename)) ? null : prev
-                );
-            } catch (e: unknown) {
-                console.error('Error during item deletion:', e);
-                setError(e instanceof Error ? e.message : '删除图片时发生异常。');
-            } finally {
-                setItemToDeleteConfirm(null);
-            }
-        },
-        [isPasswordRequiredByBackend, clientPasswordHash]
-    );
-
-    const handleRequestDeleteItem = React.useCallback(
-        (item: HistoryMetadata) => {
-            if (!skipDeleteConfirmation) {
-                setDialogCheckboxStateSkipConfirm(skipDeleteConfirmation);
-                setItemToDeleteConfirm(item);
-            } else {
-                executeDeleteItem(item);
-            }
-        },
-        [skipDeleteConfirmation, executeDeleteItem]
-    );
-
-    const handleConfirmDeletion = React.useCallback(() => {
-        if (itemToDeleteConfirm) {
-            executeDeleteItem(itemToDeleteConfirm);
-            setSkipDeleteConfirmation(dialogCheckboxStateSkipConfirm);
-        }
-    }, [itemToDeleteConfirm, executeDeleteItem, dialogCheckboxStateSkipConfirm]);
-
-    const handleCancelDeletion = React.useCallback(() => {
-        setItemToDeleteConfirm(null);
-    }, []);
+              : undefined,
+        configurationStatus: config.configError
+            ? ('error' as const)
+            : config.config.configured === null
+              ? ('checking' as const)
+              : config.config.configured
+                ? ('ready' as const)
+                : ('missing' as const),
+        onOpenSettings: openSettings
+    };
+    const applyReuse = (entry: HistoryMetadata) => {
+        cancelSending();
+        const values = historyComposerValues(entry);
+        if (entry.mode === 'generate') generation.restoreDraft({ values });
+        else editing.restoreDraft({ values, references: [], baseMask: null, mask: null, points: [] });
+        setMode(entry.mode);
+        setSurface('compose');
+        setReuseEntry(null);
+        focusPrompt(entry.mode);
+        setNotice(
+            `${entry.mode === 'edit' ? '参数已填回，请重新添加原参考图和蒙版。' : '参数已填回，调整后可手动生成。'}${entry.model && !isGptImageModel(entry.model) ? '原模型已不可选，已使用默认模型。' : ''}`
+        );
+    };
+    const needsPersistence = library.temporaryCount > 0 || library.pendingCount > 0;
+    const notices =
+        notice ||
+        generationDraft.message ||
+        editingDraft.message ||
+        library.error ||
+        needsPersistence ||
+        library.storageWarning ||
+        library.databaseFailed ||
+        library.migrationError ||
+        library.migration?.status === 'partial' ||
+        library.migration?.status === 'needs-recovery';
 
     return (
-        <main className='studio-shell min-h-screen px-4 py-5 text-foreground sm:px-6 lg:px-9 lg:py-7'>
-            <PasswordDialog
-                isOpen={isPasswordDialogOpen}
-                onOpenChange={setIsPasswordDialogOpen}
-                onSave={handleSavePassword}
-                title={passwordDialogContext === 'retry' ? '请填写访问密码' : '配置访问密码'}
-                description={
-                    passwordDialogContext === 'retry'
-                        ? '访问密码缺失或不正确。保存后，请手动重新提交。'
-                        : '填写工作台服务配置的操作密码。'
+        <main
+            className='studio-app'
+            onDragOver={(event) => {
+                if (event.dataTransfer.types.includes('Files') && !event.defaultPrevented) {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = 'none';
                 }
+            }}
+            onDrop={(event) => {
+                if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+            }}>
+            <ConnectionGuide
+                historyOpen={surface === 'history'}
+                onToggleHistory={() => setSurface(surface === 'history' ? 'canvas' : 'history')}
+                open={settingsOpen}
+                onOpenChange={setSettingsOpen}
+                configured={config.config.configured}
+                source={config.config.source}
+                checkFailed={!!config.configError}
+                configError={config.configError}
+                onRefresh={config.refresh}
+                onConfigChange={config.applyConfig}
+                isTaskRunning={task.isLoading}
+                passwordRequired={!!config.passwordRequired}
+                clientPasswordHash={config.passwordHash}
+                onPasswordAccepted={config.acceptPasswordHash}
             />
-            <div className='mx-auto flex w-full max-w-[1600px] flex-col gap-5'>
-                <ConnectionGuide
-                    configured={apiConfigured}
-                    source={apiConfigSource}
-                    checkFailed={configCheckFailed}
-                    configError={configError}
-                    onRefresh={refreshApiConfig}
-                    onConfigChange={(config) => {
-                        configRequestVersionRef.current += 1;
-                        setApiConfigured(config.configured);
-                        setApiConfigSource(config.source);
-                        setConfigCheckFailed(false);
-                        setConfigError(null);
-                        setError(null);
-                    }}
-                    isTaskRunning={isLoading}
-                    passwordRequired={!!isPasswordRequiredByBackend}
-                    clientPasswordHash={clientPasswordHash}
-                />
-                <div className='studio-workspace grid min-w-0 grid-cols-1 items-stretch gap-5 lg:grid-cols-[400px_minmax(0,1fr)] xl:grid-cols-[440px_minmax(0,1fr)]'>
-                    <div className='studio-composer relative flex min-w-0 flex-col lg:h-[680px]'>
-                        <div className={mode === 'generate' ? 'block h-full w-full' : 'hidden'}>
-                            <GenerationForm
-                                onSubmit={handleApiCall}
-                                isLoading={isLoading}
-                                currentMode={mode}
-                                onModeChange={setMode}
-                                isPasswordRequiredByBackend={isPasswordRequiredByBackend}
-                                clientPasswordHash={clientPasswordHash}
-                                onOpenPasswordDialog={handleOpenPasswordDialog}
-                                model={genModel}
-                                setModel={setGenModel}
-                                prompt={genPrompt}
-                                setPrompt={setGenPrompt}
-                                n={genN}
-                                setN={setGenN}
-                                size={genSize}
-                                setSize={setGenSize}
-                                customWidth={genCustomWidth}
-                                setCustomWidth={setGenCustomWidth}
-                                customHeight={genCustomHeight}
-                                setCustomHeight={setGenCustomHeight}
-                                quality={genQuality}
-                                setQuality={setGenQuality}
-                                outputFormat={genOutputFormat}
-                                setOutputFormat={setGenOutputFormat}
-                                compression={genCompression}
-                                setCompression={setGenCompression}
-                                background={genBackground}
-                                setBackground={setGenBackground}
-                                moderation={genModeration}
-                                setModeration={setGenModeration}
-                                enableStreaming={enableStreaming}
-                                setEnableStreaming={setEnableStreaming}
-                                partialImages={partialImages}
-                                setPartialImages={setPartialImages}
-                            />
+            <nav className='studio-mobile-nav' role='tablist' aria-label='工作台视图'>
+                {SURFACES.map(([value, label, Icon], index) => (
+                    <button
+                        key={value}
+                        id={`studio-tab-${value}`}
+                        type='button'
+                        role='tab'
+                        aria-controls={`studio-panel-${value}`}
+                        aria-selected={surface === value}
+                        tabIndex={surface === value ? 0 : -1}
+                        onClick={() => setSurface(value)}
+                        onKeyDown={(event) => {
+                            const nextIndex =
+                                event.key === 'ArrowRight'
+                                    ? (index + 1) % SURFACES.length
+                                    : event.key === 'ArrowLeft'
+                                      ? (index + SURFACES.length - 1) % SURFACES.length
+                                      : event.key === 'Home'
+                                        ? 0
+                                        : event.key === 'End'
+                                          ? SURFACES.length - 1
+                                          : null;
+                            if (nextIndex === null) return;
+                            event.preventDefault();
+                            const next = SURFACES[nextIndex][0];
+                            setSurface(next);
+                            document.getElementById(`studio-tab-${next}`)?.focus();
+                        }}>
+                        <Icon size={16} aria-hidden />
+                        {label}
+                        {value === 'canvas' && task.isLoading && <span className='studio-busy-dot' />}
+                    </button>
+                ))}
+            </nav>
+            {notices && (
+                <div className='studio-notices' aria-label='工作台通知'>
+                    {notice && (
+                        <div className='studio-notice' role='status'>
+                            <p>{notice}</p>
+                            <Button
+                                type='button'
+                                variant='outline'
+                                size='icon'
+                                aria-label='关闭操作提示'
+                                onClick={() => setNotice(null)}>
+                                <X />
+                            </Button>
                         </div>
-                        <div className={mode === 'edit' ? 'block h-full w-full' : 'hidden'}>
-                            <EditingForm
-                                onSubmit={handleApiCall}
-                                isLoading={isLoading || isSendingToEdit}
-                                currentMode={mode}
-                                onModeChange={setMode}
-                                isPasswordRequiredByBackend={isPasswordRequiredByBackend}
-                                clientPasswordHash={clientPasswordHash}
-                                onOpenPasswordDialog={handleOpenPasswordDialog}
-                                editModel={editModel}
-                                setEditModel={setEditModel}
-                                imageFiles={editImageFiles}
-                                sourceImagePreviewUrls={editSourceImagePreviewUrls}
-                                setImageFiles={setEditImageFiles}
-                                setSourceImagePreviewUrls={setEditSourceImagePreviewUrls}
-                                maxImages={MAX_EDIT_IMAGES}
-                                editPrompt={editPrompt}
-                                setEditPrompt={setEditPrompt}
-                                editN={editN}
-                                setEditN={setEditN}
-                                editSize={editSize}
-                                setEditSize={setEditSize}
-                                editCustomWidth={editCustomWidth}
-                                setEditCustomWidth={setEditCustomWidth}
-                                editCustomHeight={editCustomHeight}
-                                setEditCustomHeight={setEditCustomHeight}
-                                editQuality={editQuality}
-                                setEditQuality={setEditQuality}
-                                editOutputFormat={editOutputFormat}
-                                setEditOutputFormat={setEditOutputFormat}
-                                editCompression={editCompression}
-                                setEditCompression={setEditCompression}
-                                editBackground={editBackground}
-                                setEditBackground={setEditBackground}
-                                editModeration={editModeration}
-                                setEditModeration={setEditModeration}
-                                editBrushSize={editBrushSize}
-                                setEditBrushSize={setEditBrushSize}
-                                editShowMaskEditor={editShowMaskEditor}
-                                setEditShowMaskEditor={setEditShowMaskEditor}
-                                editGeneratedMaskFile={editGeneratedMaskFile}
-                                setEditGeneratedMaskFile={setEditGeneratedMaskFile}
-                                editIsMaskSaved={editIsMaskSaved}
-                                setEditIsMaskSaved={setEditIsMaskSaved}
-                                editOriginalImageSize={editOriginalImageSize}
-                                setEditOriginalImageSize={setEditOriginalImageSize}
-                                editDrawnPoints={editDrawnPoints}
-                                setEditDrawnPoints={setEditDrawnPoints}
-                                editMaskPreviewUrl={editMaskPreviewUrl}
-                                setEditMaskPreviewUrl={setEditMaskPreviewUrl}
-                                enableStreaming={enableStreaming}
-                                setEnableStreaming={setEnableStreaming}
-                                partialImages={partialImages}
-                                setPartialImages={setPartialImages}
-                            />
+                    )}
+                    {[generationDraft, editingDraft].map(
+                        (draft, index) =>
+                            draft.message && (
+                                <div key={index} className='studio-notice' role='status'>
+                                    <p>
+                                        {index === 0 ? '文生图' : '编辑'}：{draft.message}
+                                    </p>
+                                    <Button variant='outline' size='sm' onClick={() => void draft.retry()}>
+                                        重试草稿
+                                    </Button>
+                                    {!draft.ready && (
+                                        <Button variant='ghost' size='sm' onClick={draft.continueWithoutRestore}>
+                                            暂不恢复
+                                        </Button>
+                                    )}
+                                </div>
+                            )
+                    )}
+                    {library.error && (
+                        <div className='studio-notice studio-notice-error' role='alert'>
+                            <p>{library.error}</p>
+                            <Button
+                                type='button'
+                                variant='outline'
+                                size='icon'
+                                aria-label='关闭错误提示'
+                                onClick={() => library.setError(null)}>
+                                <X />
+                            </Button>
                         </div>
-                    </div>
-                    <div className='flex min-h-[420px] min-w-0 flex-col lg:h-[680px]'>
-                        {error && (
-                            <Alert variant='destructive' className='mb-3 shrink-0 rounded-xl border-destructive/25 bg-destructive/5' role='alert'>
-                                <AlertTitle>操作未完成</AlertTitle>
-                                <AlertDescription>{error}</AlertDescription>
-                            </Alert>
-                        )}
-                        <ImageOutput
-                            imageBatch={latestImageBatch}
-                            viewMode={imageOutputView}
-                            onViewChange={setImageOutputView}
-                            altText='生成的图片'
-                            isLoading={isLoading || isSendingToEdit}
-                            loadingStartTime={generationStartTime}
-                            onSendToEdit={handleSendToEdit}
-                            currentMode={mode}
-                            baseImagePreviewUrl={editSourceImagePreviewUrls[0] || null}
-                            streamingPreviewImages={streamingPreviewImages}
+                    )}
+                    {needsPersistence && (
+                        <div className='studio-notice' role='status'>
+                            <div>
+                                {library.temporaryCount > 0 && (
+                                    <p>
+                                        {library.temporaryCount}{' '}
+                                        张图片尚未保存，原图仍可预览和下载。请下载后再关闭页面。
+                                    </p>
+                                )}
+                                {library.temporaryImages.map(({ url, filename }, index) =>
+                                    library.result?.some((image) => image.path === url) ? null : (
+                                        <a
+                                            key={url}
+                                            href={url}
+                                            download={filename}
+                                            className='mr-3 inline-block underline'>
+                                            下载未保存原图 {index + 1}
+                                        </a>
+                                    )
+                                )}
+                                {library.pendingCount > 0 && (
+                                    <p>{library.pendingCount} 条历史更改尚未保存，请重试后再关闭页面。</p>
+                                )}
+                            </div>
+                            <Button
+                                variant='outline'
+                                size='sm'
+                                disabled={library.retrying || library.deleting}
+                                onClick={() => void library.retryPersistence()}>
+                                {library.retrying ? <Loader2 className='animate-spin' /> : null}重试保存
+                            </Button>
+                        </div>
+                    )}
+                    {library.storageWarning && (
+                        <div className='studio-notice' role='status'>
+                            <p>{library.storageWarning}</p>
+                        </div>
+                    )}
+                    {library.databaseFailed && (
+                        <div className='studio-notice' role='alert'>
+                            <p>无法读取浏览器历史数据库。请先下载原图，恢复存储后再刷新。</p>
+                        </div>
+                    )}
+                    {(library.migrationError ||
+                        library.migration?.status === 'partial' ||
+                        library.migration?.status === 'needs-recovery') && (
+                        <div className='studio-notice' role='status'>
+                            <p>
+                                {library.migration?.status === 'needs-recovery'
+                                    ? '发现旧版迁移后保留的历史。原始数据未删除，可手动恢复。'
+                                    : '部分旧历史尚未迁移，原始数据已保留。请修复格式后重试。'}
+                            </p>
+                            <Button size='sm' variant='outline' onClick={() => void library.recoverLegacy()}>
+                                恢复遗留记录
+                            </Button>
+                        </div>
+                    )}
+                </div>
+            )}
+            <div className='studio-workspace' data-view={surface}>
+                <aside
+                    id='studio-panel-compose'
+                    role={isMobile ? 'tabpanel' : undefined}
+                    aria-labelledby={isMobile ? 'studio-tab-compose' : undefined}
+                    tabIndex={isMobile ? 0 : undefined}
+                    className='studio-composer'
+                    aria-label='创作参数'>
+                    <ModeToggle currentMode={mode} onModeChange={changeMode} />
+                    <div
+                        id='generate-form'
+                        role='tabpanel'
+                        aria-labelledby='mode-generate'
+                        className={mode === 'generate' ? 'studio-form-slot' : 'hidden'}>
+                        <GenerationForm
+                            {...generation}
+                            {...commonForm}
+                            draftStatus={mode === 'generate' ? draftStatus : null}
                         />
                     </div>
-                </div>
-
-                <div className='min-w-0'>
-                    <HistoryPanel
-                        history={history}
-                        onSelectImage={handleHistorySelect}
-                        onClearHistory={handleClearHistory}
-                        getImageSrc={getImageSrc}
-                        onDeleteItemRequest={handleRequestDeleteItem}
-                        itemPendingDeleteConfirmation={itemToDeleteConfirm}
-                        onConfirmDeletion={handleConfirmDeletion}
-                        onCancelDeletion={handleCancelDeletion}
-                        deletePreferenceDialogValue={dialogCheckboxStateSkipConfirm}
-                        onDeletePreferenceDialogChange={setDialogCheckboxStateSkipConfirm}
-                    />
-                </div>
+                    <div
+                        id='edit-form'
+                        role='tabpanel'
+                        aria-labelledby='mode-edit'
+                        className={mode === 'edit' ? 'studio-form-slot' : 'hidden'}>
+                        <EditingForm
+                            {...editing.formProps}
+                            {...commonForm}
+                            draftReady={editingDraft.ready}
+                            acceptPaste={surface !== 'history'}
+                            draftStatus={mode === 'edit' ? draftStatus : null}
+                            maskEditorHost={maskHost}
+                        />
+                    </div>
+                </aside>
+                <section
+                    id='studio-panel-canvas'
+                    role={isMobile ? 'tabpanel' : undefined}
+                    aria-labelledby={isMobile ? 'studio-tab-canvas' : undefined}
+                    tabIndex={isMobile ? 0 : undefined}
+                    className='studio-stage'
+                    aria-label='图片工作区'>
+                    <div ref={setMaskHost} className={maskVisible ? 'studio-mask-host' : 'hidden'} />
+                    <div className={maskVisible ? 'hidden' : 'studio-output-slot'}>
+                        <ImageOutput
+                            imageBatch={library.result}
+                            viewMode={library.viewMode}
+                            onViewChange={library.setViewMode}
+                            isLoading={task.isLoading || isSendingToEdit}
+                            loadingStartTime={task.startedAt}
+                            taskMode={task.taskMode}
+                            isCancelling={task.isCancelling}
+                            onCancel={commonForm.onCancel}
+                            onSendToEdit={protectSources ? setReplaceSource : sendToEdit}
+                            currentMode={mode}
+                            baseImagePreviewUrl={editing.sourceImagePreviewUrls[0] ?? null}
+                            streamingPreviewImages={task.previews}
+                            onPickIdea={!generation.prompt.trim() && generationDraft.ready ? pickIdea : undefined}
+                            onChooseFiles={editingDraft.ready ? chooseFiles : undefined}
+                            configured={config.config.configured}
+                            compareImageUrl={compareUrl ?? undefined}
+                        />
+                    </div>
+                    {library.recentHistory.length > 0 && !maskVisible && (
+                        <div className='studio-recent' data-expanded={historyExpanded}>
+                            <Button
+                                type='button'
+                                variant='ghost'
+                                size='sm'
+                                onClick={() => setHistoryExpanded((value) => !value)}
+                                aria-controls='recent-thumbnails'
+                                aria-expanded={historyExpanded}>
+                                最近创作
+                                <ChevronDown className={historyExpanded ? '' : '-rotate-90'} />
+                            </Button>
+                            <div id='recent-thumbnails' className='studio-recent-thumbnails'>
+                                {library.recentHistory.map((entry) => {
+                                    const image = entry.images[0];
+                                    return (
+                                        <button
+                                            key={entry.id}
+                                            type='button'
+                                            data-slot='image-button'
+                                            aria-label={`回看 ${entry.prompt || '未命名作品'}`}
+                                            title={entry.prompt || '未命名作品'}
+                                            aria-current={library.resultId === entry.id || undefined}
+                                            data-selected={library.resultId === entry.id || undefined}
+                                            onClick={() => void selectHistory(entry)}>
+                                            <HistoryThumbnail
+                                                filename={image.filename}
+                                                mode={historyImageStorage(image, entry)}
+                                                temporaryUrl={library.getTemporaryUrl(image.filename, entry.id)}
+                                                alt={entry.prompt || '创作缩略图'}
+                                            />
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                    )}
+                </section>
+                <section
+                    id='studio-panel-history'
+                    role={isMobile ? 'tabpanel' : undefined}
+                    aria-labelledby={isMobile ? 'studio-tab-history' : undefined}
+                    tabIndex={isMobile ? 0 : undefined}
+                    className='studio-history-surface'
+                    aria-label='创作记录区域'>
+                    {surface === 'history' && (
+                        <HistoryPanel
+                            skipDelete={config.skipDelete}
+                            onRestoreConfirmation={() => config.setSkipDelete(false)}
+                            history={library.history}
+                            loading={library.loadingHistory}
+                            loadingSummary={library.loadingSummary}
+                            summary={library.summary}
+                            filteredCount={library.filteredCount}
+                            page={library.page}
+                            onPageChange={library.setPage}
+                            query={library.query}
+                            onQueryChange={library.setQuery}
+                            favoritesOnly={library.favoritesOnly}
+                            onFavoritesChange={library.setFavoritesOnly}
+                            onToggleFavorite={library.toggleFavorite}
+                            onReuse={(entry) => setReuseEntry(entry)}
+                            onManageStorage={() => setStorageOpen(true)}
+                            onSelectImage={(entry) => void selectHistory(entry)}
+                            onClearHistory={() => {
+                                setClearError(null);
+                                setClearOpen(true);
+                            }}
+                            getImageSrc={library.getTemporaryUrl}
+                            onDeleteItemRequest={requestDelete}
+                            itemPendingDeleteConfirmation={itemToDelete}
+                            onConfirmDeletion={() => void confirmDelete()}
+                            onCancelDeletion={() => setItemToDelete(null)}
+                            deletePreferenceDialogValue={skipDialog}
+                            onDeletePreferenceDialogChange={setSkipDialog}
+                            busy={library.deleting || library.retrying}
+                        />
+                    )}
+                </section>
             </div>
+            <Dialog
+                open={!!replaceSource}
+                onOpenChange={(open) => {
+                    if (!open) setReplaceSource(null);
+                }}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>用这张原图继续编辑？</DialogTitle>
+                        <DialogDescription>
+                            这会替换编辑草稿中的 {editing.imageFiles.length}{' '}
+                            张参考图，并清除原有蒙版。编辑描述和参数保留，不会自动提交。
+                        </DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button variant='outline' onClick={() => setReplaceSource(null)}>
+                            取消
+                        </Button>
+                        <Button
+                            onClick={() => {
+                                if (replaceSource) void sendToEdit(replaceSource);
+                                setReplaceSource(null);
+                            }}>
+                            替换参考图
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+            <PasswordDialog
+                isOpen={config.passwordOpen}
+                onOpenChange={config.setPasswordOpen}
+                onSave={(password) =>
+                    void config.savePassword(password).catch(() => library.setError('无法处理密码，请刷新页面后重试。'))
+                }
+                title={config.passwordError ? '访问密码不正确' : '工作台访问密码'}
+                description='输入工作台操作密码。保存后请手动重新提交，工作台不会自动重试付费请求。'
+            />
+            <LibraryStorageDialog
+                open={storageOpen}
+                onOpenChange={setStorageOpen}
+                getTemporaryUrl={library.getTemporaryUrl}
+                hasPendingChanges={library.pendingCount > 0}
+                onImported={() => setNotice('备份已导入，图片和参数已保存在当前浏览器。')}
+            />
+            <Dialog open={clearDraftOpen} onOpenChange={setClearDraftOpen}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>清空当前草稿？</DialogTitle>
+                        <DialogDescription>当前模式的描述、参数、参考图和蒙版会重置，创作记录保留。</DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button variant='outline' onClick={() => setClearDraftOpen(false)}>
+                            取消
+                        </Button>
+                        <Button
+                            variant='destructive'
+                            onClick={() => {
+                                if (mode === 'generate') generation.restoreDraft({ values: DEFAULT_COMPOSER_VALUES });
+                                else
+                                    editing.restoreDraft({
+                                        values: DEFAULT_COMPOSER_VALUES,
+                                        references: [],
+                                        points: []
+                                    });
+                                setClearDraftOpen(false);
+                            }}>
+                            确认清空草稿
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+            <Dialog
+                open={!!reuseEntry}
+                onOpenChange={(open) => {
+                    if (!open) setReuseEntry(null);
+                }}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>复用这次创作参数？</DialogTitle>
+                        <DialogDescription>
+                            将替换{reuseEntry?.mode === 'edit' ? '编辑' : '文生图'}草稿的提示词和参数。
+                            {reuseEntry?.mode === 'edit' ? '原始参考图和蒙版未保存在历史中，需要重新添加。' : ''}
+                            不会自动生成图片。
+                        </DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button variant='outline' onClick={() => setReuseEntry(null)}>
+                            取消
+                        </Button>
+                        <Button
+                            disabled={
+                                task.isLoading ||
+                                isSendingToEdit ||
+                                !(reuseEntry?.mode === 'edit' ? editingDraft.ready : generationDraft.ready)
+                            }
+                            onClick={() => {
+                                if (reuseEntry) applyReuse(reuseEntry);
+                            }}>
+                            确认复用
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+            <Dialog
+                open={clearOpen}
+                onOpenChange={(open) => {
+                    if (library.deleting) return;
+                    setClearOpen(open);
+                    if (!open) setClearError(null);
+                }}>
+                <DialogContent closeDisabled={library.deleting}>
+                    <DialogHeader>
+                        <DialogTitle>清空创作记录？</DialogTitle>
+                        <DialogDescription>
+                            将清空全部 {library.summary.count} 条记录（含收藏，共 {library.summary.images}{' '}
+                            张图片），不限于当前页或筛选结果。浏览器保存的原图会一并删除，工作台磁盘原图保留。此操作无法撤销。
+                        </DialogDescription>
+                    </DialogHeader>
+                    {clearError && (
+                        <Alert variant='destructive'>
+                            <AlertDescription>{clearError}</AlertDescription>
+                        </Alert>
+                    )}
+                    <DialogFooter>
+                        <Button variant='outline' disabled={library.deleting} onClick={() => setClearOpen(false)}>
+                            取消
+                        </Button>
+                        <Button
+                            variant='destructive'
+                            disabled={library.deleting}
+                            onClick={() => {
+                                setClearError(null);
+                                void library.clearHistory().then((success) => {
+                                    if (success) setClearOpen(false);
+                                    else setClearError('清空历史失败，原图和记录已保留。请重试。');
+                                });
+                            }}>
+                            {library.deleting && <Loader2 className='animate-spin' />}确认清空
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </main>
     );
 }

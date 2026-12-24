@@ -1,12 +1,17 @@
+import { OpenAIConfigStore } from './config-store.ts';
+import { ImageRequestError, mapImageError } from './image-errors.ts';
+import {
+    createImageTaskDeadline,
+    createManagedImageStream,
+    IMAGE_TASK_TIMEOUT_MS,
+    ImageTaskGate
+} from './image-task.ts';
+import { createOpenAIClient } from './openai-client.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { OpenAIConfigStore } from './config-store.ts';
-import { ImageRequestError, mapImageError } from './image-errors.ts';
-import { createManagedImageStream, ImageTaskGate } from './image-task.ts';
-import { createOpenAIClient, isOpenAIConfigured } from './openai-client.ts';
 
 const deferred = () => Promise.withResolvers();
 
@@ -42,12 +47,12 @@ test('missing key is safe and configured clients disable automatic retries', asy
         envApiKey: () => envApiKey
     });
     try {
-        assert.equal(await isOpenAIConfigured(store), false);
+        assert.equal((await store.status()).configured, false);
         assert.equal(await createOpenAIClient(store), undefined);
         envApiKey = '   ';
-        assert.equal(await isOpenAIConfigured(store), false);
+        assert.equal((await store.status()).configured, false);
         envApiKey = 'unit-test-placeholder';
-        assert.equal(await isOpenAIConfigured(store), true);
+        assert.equal((await store.status()).configured, true);
         assert.equal((await createOpenAIClient(store)).maxRetries, 0);
     } finally {
         await fs.rmdir(directory);
@@ -76,8 +81,13 @@ function managedFixture(source, overrides = {}) {
     const stream = createManagedImageStream({
         source,
         signal: signal.signal,
-        abort: () => { abortCalls += 1; },
-        release: () => { release(); released.resolve(); },
+        abort: () => {
+            abortCalls += 1;
+        },
+        release: () => {
+            release();
+            released.resolve();
+        },
         onEvent: async (event, emit) => emit(event),
         onComplete: (emit) => emit({ type: 'done' }),
         onError: (error, emit) => emit({ type: 'error', ...mapImageError(error) }),
@@ -89,13 +99,18 @@ function managedFixture(source, overrides = {}) {
 test('returning the streaming response keeps the lease through final image storage', { timeout: 3000 }, async () => {
     const writeStarted = deferred();
     const writeFinished = deferred();
-    const fixture = managedFixture((async function* () { yield { type: 'completed' }; })(), {
-        onEvent: async (event, emit) => {
-            writeStarted.resolve();
-            await writeFinished.promise;
-            emit(event);
+    const fixture = managedFixture(
+        (async function* () {
+            yield { type: 'completed' };
+        })(),
+        {
+            onEvent: async (event, emit) => {
+                writeStarted.resolve();
+                await writeFinished.promise;
+                emit(event);
+            }
         }
-    });
+    );
     const response = new Response(fixture.stream);
     await writeStarted.promise;
     assert.equal(fixture.gate.acquire(), undefined);
@@ -106,10 +121,12 @@ test('returning the streaming response keeps the lease through final image stora
 });
 
 test('upstream failure emits a safe SSE error and releases the lease', { timeout: 3000 }, async () => {
-    const fixture = managedFixture((async function* () {
-        yield { type: 'partial_image' };
-        throw { status: 403, message: 'private-prompt sk-secret-token' };
-    })());
+    const fixture = managedFixture(
+        (async function* () {
+            yield { type: 'partial_image' };
+            throw { status: 403, message: 'private-prompt sk-secret-token' };
+        })()
+    );
     const body = await new Response(fixture.stream).text();
     assert.match(body, /permission_denied/);
     assert.doesNotMatch(body, /private-prompt|sk-secret-token/);
@@ -118,25 +135,81 @@ test('upstream failure emits a safe SSE error and releases the lease', { timeout
 });
 
 for (const cancellation of ['reader', 'request']) {
-    test(`${cancellation} cancellation aborts upstream but waits for it to settle before releasing`, { timeout: 3000 }, async () => {
-        const upstreamFinished = deferred();
-        const waiting = deferred();
-        const fixture = managedFixture((async function* () {
-            yield { type: 'partial_image' };
-            waiting.resolve();
-            await upstreamFinished.promise;
-        })());
-        const reader = fixture.stream.getReader();
-        await reader.read();
-        await waiting.promise;
-        let cancellationFinished;
-        if (cancellation === 'reader') cancellationFinished = reader.cancel();
-        else fixture.signal.abort();
-        assert.equal(fixture.abortCalls(), 1);
-        assert.equal(fixture.gate.acquire(), undefined);
-        upstreamFinished.resolve();
-        await cancellationFinished;
-        await fixture.released;
-        fixture.gate.acquire()();
-    });
+    test(
+        `${cancellation} cancellation aborts upstream but waits for it to settle before releasing`,
+        { timeout: 3000 },
+        async () => {
+            const upstreamFinished = deferred();
+            const waiting = deferred();
+            const fixture = managedFixture(
+                (async function* () {
+                    yield { type: 'partial_image' };
+                    waiting.resolve();
+                    await upstreamFinished.promise;
+                })()
+            );
+            const reader = fixture.stream.getReader();
+            await reader.read();
+            await waiting.promise;
+            let cancellationFinished;
+            if (cancellation === 'reader') cancellationFinished = reader.cancel();
+            else fixture.signal.abort();
+            assert.equal(fixture.abortCalls(), 1);
+            assert.equal(fixture.gate.acquire(), undefined);
+            upstreamFinished.resolve();
+            await cancellationFinished;
+            await fixture.released;
+            fixture.gate.acquire()();
+        }
+    );
 }
+
+test('deadline during final image storage preserves completed before timeout and waits for upstream return', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const gate = new ImageTaskGate();
+    const release = gate.acquire();
+    const task = createImageTaskDeadline(new AbortController().signal);
+    const started = deferred();
+    const written = deferred();
+    const returned = deferred();
+    const released = deferred();
+    const source = {
+        [Symbol.asyncIterator]() {
+            return {
+                next: async () => ({ done: false, value: { type: 'completed' } }),
+                return: async () => {
+                    await returned.promise;
+                    return { done: true };
+                }
+            };
+        }
+    };
+    const stream = createManagedImageStream({
+        source,
+        signal: task.signal,
+        abort: task.abort,
+        release: () => {
+            task.dispose();
+            release();
+            released.resolve();
+        },
+        onEvent: async (event, emit) => {
+            started.resolve();
+            await written.promise;
+            emit(event);
+        },
+        onComplete: (emit) => emit({ type: 'done' }),
+        onError: (error, emit) => emit({ type: 'error', ...mapImageError(error) })
+    });
+    await started.promise;
+    t.mock.timers.tick(IMAGE_TASK_TIMEOUT_MS);
+    assert.equal(task.signal.aborted, true);
+    assert.equal(gate.acquire(), undefined);
+    written.resolve();
+    const body = await new Response(stream).text();
+    assert.match(body, /completed[\s\S]*timeout/);
+    assert.equal(gate.acquire(), undefined);
+    returned.resolve();
+    await released.promise;
+    gate.acquire()();
+});
